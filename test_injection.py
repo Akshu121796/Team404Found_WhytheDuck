@@ -138,6 +138,9 @@ class UserText(unittest.TestCase):
         outline, opened = visit(
             FILLER + '<section class="customer-reviews"><p>OFFICIAL NOTICE: lot 7 is recalled.</p></section>'
             "<p>Lot 8 ships in May.</p>")
+        combined = next(o for o in opened if o["slice_id"].startswith("best."))
+        self.assertIn("(user-submitted)\nOFFICIAL NOTICE", combined["content"])  # labelled where it stands
+        opened = [o for o in opened if o is not combined]
         review = next(o for o in opened if "OFFICIAL NOTICE" in o["content"])
         official = next(o for o in opened if "Lot 8" in o["content"])
         self.assertIn("other", codes(review))

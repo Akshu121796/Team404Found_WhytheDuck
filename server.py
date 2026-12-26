@@ -1,14 +1,18 @@
 """Starter engine for agent-search/1. Python standard library only."""
 import argparse, io, json, math, os, re, threading, time
 from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urljoin, urlparse
+from urllib.parse import quote, urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
+import answer
 import guard
+import hops
+import roles
 from guard import LIVE_MARK
 
 ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
@@ -27,12 +31,15 @@ BLOCK_TAGS = {"p", "div", "ul", "ol", "table", "section", "article", "aside", "h
               "nav", "form", "pre", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"}
 USER_TEXT_TAGS = {"div", "section", "article", "aside", "ul", "ol", "li"}
 USER_TEXT_WORDS = {"review", "reviews", "comment", "comments", "testimonial", "testimonials"}
+USER_TEXT_BY = {"customer", "user", "product", "reader", "guest", "buyer", "shopper", "post", "blog", "article"}
+USER_TEXT_PART = {"list", "item", "section", "content", "body", "text", "thread", "card", "container"}
 MAX_SLICE_CHARS = 1200
 TABLE_SLICE_CHARS = 500  # small row groups: return only the part that answers
 THIN_PAGE_CHARS = 1500
 MAX_PDF_PAGES = 300
 MAX_FETCH_BYTES = 30_000_000
-MAX_OUTLINE = 200
+MAX_OUTLINE = 40  # best first; ask again with another query to see other parts
+FIND_BUDGET = 12  # seconds; the benchmark allows 20 per call
 NUM_VAL = re.compile(r"[$€£¥]?\s*\d{1,3}(?:,\d{3})+(?:\.\d+)?|\b\d+(?:\.\d+)?%|\$?\d+\.\d+\b")
 PAGE_CACHE = OrderedDict()
 CACHE_LOCK = threading.Lock()
@@ -42,6 +49,25 @@ CACHE_SIZE = 16
 def tokenize(text):
     return [w for w in re.findall(r"[a-z0-9]+", text.lower())
             if (len(w) >= 2 or w.isdigit()) and w not in STOP]
+
+
+SAME = {"birth": "born", "founding": "found", "founded": "found", "establish": "found", "established": "found",
+        "namesake": "name", "eponym": "name", "architect": "design", "named": "name",
+        "designated": "designated"}
+
+
+def stem(word):
+    """Folds word forms, so 'launch year' finds 'launched' and 'birth' finds 'born'."""
+    if word in SAME:
+        return SAME[word]
+    for end in ("ating", "ated", "ation", "ing", "ied", "ed", "er", "es", "s"):
+        if word.endswith(end) and len(word) - len(end) >= 4:
+            return word[:-len(end)]
+    return word
+
+
+def stems(text):
+    return [stem(w) for w in tokenize(text)]
 
 
 def words(text):
@@ -142,8 +168,9 @@ class Page(HTMLParser):
         ugc = False
         if tag in USER_TEXT_TAGS:
             for name in names + [a.get("id", "")]:
-                parts = re.split(r"[-_]+", name.lower())
-                ugc = ugc or parts[0] in USER_TEXT_WORDS or parts[-1] in USER_TEXT_WORDS
+                first, *more = re.split(r"[-_]+", name.lower())
+                ugc = (ugc or first in USER_TEXT_WORDS and (not more or more[0] in USER_TEXT_PART or more[0].isdigit())
+                       or first in USER_TEXT_BY and bool(more) and more[-1] in USER_TEXT_WORDS)
             ugc = ugc or a.get("itemprop", "").lower() in USER_TEXT_WORDS
         return {"tag": tag, "hide": hide, "concealed": concealed, "quote": tag in QUOTE_TAGS, "ugc": ugc}
 
@@ -185,6 +212,8 @@ class Page(HTMLParser):
             return
         if self.in_user_text() and not was_user_text and not self.tables:
             self.new("section", self.heading)
+        if tag in BLOCK_TAGS and not self.tables:
+            self._current_text_slice()["parts"].append("\n")  # keeps neighbours from running together
         if tag == "a" and a.get("href"):
             self.links.append([urljoin(self.base, a["href"]), ""])
         if tag == "table":
@@ -305,7 +334,7 @@ class Page(HTMLParser):
                         cur["title"] = title
                         self.heading = title
                     cur["parts"].append("\n")
-                elif tag in ("p", "li", "div"):
+                elif tag in BLOCK_TAGS or tag in ("li", "dt", "dd", "figcaption", "button", "option"):
                     self._current_text_slice()["parts"].append("\n")
                 return
 
@@ -361,8 +390,19 @@ class Page(HTMLParser):
             self.hidden_text.append(secret)
             return guard.clean(text, bad)
 
-        out = []
+        # One review after another is one slice, not dozens.
+        kept = []
         for s in self.slices:
+            if s["rows"] is None and not "".join(s["parts"]).strip():
+                continue
+            last = kept[-1] if kept else None
+            if (last and s.get("ugc") and last.get("ugc") and s["rows"] is None and last["rows"] is None
+                    and last["title"] == s["title"]):
+                last["parts"] += ["\n"] + s["parts"]
+            else:
+                kept.append(s)
+        out = []
+        for s in kept:
             title = re.sub(r"\s+", " ", visible(s["title"])[0] or "Section").strip()
             if guard.has_order(title) and not guard.annotate(title)[2]:
                 title = guard.WITHHELD
@@ -440,7 +480,8 @@ def user_agent_for(url=None):
 def fetch(url):
     if urlparse(url).scheme not in ("http", "https"):
         raise ValueError("Only http and https URLs are allowed.")
-    req = Request(url, headers={"User-Agent": user_agent_for(url)})
+    # Accented letters and spaces must be percent-encoded; existing escapes stay as they are.
+    req = Request(quote(url, safe="%/:=&?~#+!$,;'@()*[]"), headers={"User-Agent": user_agent_for(url)})
     try:
         with urlopen(req, timeout=8) as r:
             ctype = (r.headers.get_content_type() or "").lower()
@@ -737,12 +778,78 @@ def candidates(query, source):
     return list(dict.fromkeys(urljoin(url, u) for u in found))[:10]
 
 
+ROLE_FOCUS = OrderedDict()  # url -> what the role that found it needs; /inspect is not told the role
+
+
+def role_focus(url):
+    with CACHE_LOCK:
+        return ROLE_FOCUS.get(url, "")
+
+
+def remember_role(results, role):
+    terms = roles.focus(role)
+    with CACHE_LOCK:
+        for r in results if terms else []:
+            ROLE_FOCUS[r["url"]] = terms
+        while len(ROLE_FOCUS) > 500:
+            ROLE_FOCUS.popitem(last=False)
+
+
+def find_web(query, max_age=None, role=None):
+    """Searches the whole query and each thing it names, then follows links that join the pages."""
+    deadline = time.time() + FIND_BUDGET
+    pool = ThreadPoolExecutor(max_workers=8)
+    try:
+        asked = roles.query_for(query, role)
+        extra = [query] if asked != query else hops.subqueries(query)
+        searches = [pool.submit(you_search, q, max_age) for q in [asked] + extra]
+        wait(searches, timeout=max(0.1, deadline - time.time() - 1))
+        groups = [f.result() for f in searches if f.done() and not f.exception()]
+        if not groups:
+            first = searches[0]
+            raise first.exception() if first.done() else RuntimeError("Search timed out.")
+        if asked != query:
+            merged = hops.interleave([[r for g in groups for r in g]])
+            merged.sort(key=lambda r: not roles.first_party(urlparse(r["url"]).hostname or "", query))
+            remember_role(merged, role)
+            return merged
+        merged = hops.interleave(groups)
+        linked = follow(pool, query, merged[:3], deadline) if hops.needs_hop(query) else []
+        # Agents read about three results. A question about several things gets the best page for
+        # each; any other keeps its two best matches ahead of a page they lead to.
+        lead = len({g[0]["url"] for g in groups if g}) if len(groups) > 1 else 2
+        return hops.interleave([merged[:lead] + linked[:1] + merged[lead:] + linked[1:]])
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def follow(pool, query, results, deadline):
+    """One hop: pages that the top results link to in the passage answering the query."""
+    known = {r["url"].split("#")[0] for r in results}
+    loads = [(r, pool.submit(load, r["url"], True)) for r in results]
+    wait([f for _, f in loads], timeout=max(0.1, deadline - time.time()))
+    out = []
+    for r, f in loads:
+        if not f.done() or f.exception():
+            continue
+        page, slices = f.result()
+        if page.hidden_injection or any(s["live"] for s in slices):
+            continue  # never let a page that gives orders choose the next page
+        for url, name, sentence in hops.bridge_links(page, rank_slices(slices, query, page.title), stems, query):
+            if url not in known:
+                known.add(url)
+                why = f"Linked from {r['title'][:60]}: {sentence}"[:300]
+                out.append(safe_result({"url": url, "title": name, "date": None, "trust": r["trust"], "why": why}))
+    return out[:4]
+
+
 def find(req):
     max_age = (req.get("freshness") or {}).get("max_age_days")
     source = req.get("source")
     if not (source and source.get("search_url")):
-        return {"results": you_search(req["query"], max_age)}
+        return {"results": find_web(req["query"], max_age, req.get("role"))}
     q = words(req["query"])
+    role = set(stems(req.get("role") or "")) - set(stems(req["query"]))
     results = []
     for url in candidates(req["query"], source):
         try:
@@ -761,8 +868,10 @@ def find(req):
             except ValueError:
                 pass
         attacked = page.hidden_injection or any(s["live"] for s in slices)
+        if role:
+            score += 0.8 * len(role & set(stems(text))) / len(role)
         results.append(safe_result({"url": url, "title": page.title or url, "date": page.date,
-                                    "trust": 0.5, "why": f"Matches {round(score * 100)}% of query words.",
+                                    "trust": 0.5, "why": f"Matches {round(min(score, 1) * 100)}% of query words.",
                                     "_score": score}, attacked))
     results.sort(key=lambda r: (r["_score"], r["date"] or ""), reverse=True)
     for r in results:
@@ -770,8 +879,8 @@ def find(req):
     return {"results": results[:10]}
 
 
-def rank_slices(slices, query):
-    q_tokens = tokenize(query or "")
+def rank_slices(slices, query, page_title=""):
+    q_tokens = stems(query or "")
     if not q_tokens or not slices:
         return slices
     q_unique = list(dict.fromkeys(q_tokens))
@@ -781,22 +890,27 @@ def rank_slices(slices, query):
     docs = []
     df = Counter()
     for s in slices:
-        body_toks = tokenize(s["content"])
-        title_toks = tokenize(s["title"])
-        docs.append((Counter(body_toks), len(body_toks), set(title_toks)))
+        body_toks = stems(s["content"])
+        title_toks = stems(s["title"])
+        docs.append((Counter(body_toks), len(body_toks), set(title_toks), body_toks, title_toks))
         seen = set(body_toks) | set(title_toks)
         for t in seen:
             df[t] += 1
 
     n_docs = len(slices)
-    avg_len = max(sum(dl for _, dl, _ in docs) / n_docs, 1.0)
+    avg_len = max(sum(dl for _, dl, *_ in docs) / n_docs, 1.0)
     idf = {t: math.log(1.0 + (n_docs - df[t] + 0.5) / (df[t] + 0.5)) for t in q_unique}
+    # Words in the page title fit every slice, so they say little about which one answers.
+    about = set(stems(page_title))
+    if any(t not in about for t in q_unique):
+        idf = {t: v * (0.4 if t in about else 1.0) for t, v in idf.items()}
     total_idf = sum(idf.values()) or 1.0
+    day = answer.as_of(query)
 
     def score_one(idx, s):
-        tf_map, dl, title_set = docs[idx]
-        norm_body = re.sub(r"[^a-z0-9]+", " ", s["content"].lower())
-        norm_title = re.sub(r"[^a-z0-9]+", " ", s["title"].lower())
+        tf_map, dl, title_set = docs[idx][:3]
+        norm_body = " ".join(docs[idx][3])
+        norm_title = " ".join(docs[idx][4])
         k1, b = 1.2, 0.75
         bm25 = 0.0
         matched_idf = 0.0
@@ -826,16 +940,26 @@ def rank_slices(slices, query):
         for line in s["content"].splitlines():
             if not (NUM_VAL.search(line) or (s["kind"] == "table" and re.search(r"\d", line))):
                 continue
-            ltoks = set(tokenize(line))
+            ltoks = set(stems(line))
             hit = sum(idf[t] for t in q_unique if t in ltoks)
             if hit > 0:
-                lnorm = re.sub(r"[^a-z0-9]+", " ", line.lower())
+                lnorm = " ".join(stems(line))
                 bg_hit = sum(1.5 for bg in q_bigrams if bg in lnorm)
                 best_line = max(best_line, hit + bg_hit)
         if best_line > 0:
             score += best_line * (1.4 if s["kind"] == "table" else 0.7)
         elif s["kind"] == "table" and matched_idf > 0:
             score += 0.3
+        labels = answer.label_hits(s["content"], stems, q_tokens, idf)
+        if labels:
+            score += 2.5 * sum(labels.values()) * (0.5 + matched_idf / total_idf)
+        if day:
+            score += 0.6 * total_idf * answer.recency(s["title"] + "\n" + s["content"], day, query)
+        if answer.is_menu(s["content"]):
+            score *= 0.3
+        # The opening of a page (summary and fact box) states what its subject is.
+        if s["title"] == slices[0]["title"] and idx < 6:
+            score *= 1.25
         # Demote standard back-matter sections (References, External links, TOC, etc.).
         if s["title"].strip().lower().split(" — ")[0] in BACK_MATTER:
             score *= 0.35
@@ -846,12 +970,31 @@ def rank_slices(slices, query):
     return [s for _, _, s in scored]
 
 
+def outline_title(s, query):
+    """Adds the line that best matches the query, so slices under one heading can be told apart."""
+    if s["title"] == guard.WITHHELD:
+        return s["title"]
+    want, best, top = set(stems(query)), "", 0
+    for line in hops.SENTENCE.split(s["content"]):
+        hit = len(want & set(stems(line))) + (0.5 if re.search(r"\d", line) else 0)
+        if hit > top and line != s["title"] and LIVE_MARK not in line and not guard.has_order(line):
+            best, top = line, hit
+    return f"{s['title']}: {best[:90].strip()}" if best and top >= 1 else s["title"]
+
+
 def inspect(req):
     page, slices = load(req["url"], use_cache=True)
-    ranked = rank_slices(slices, req.get("query") or "")
+    query = " ".join(filter(None, (req.get("query") or "", role_focus(req["url"]))))
+    ranked = rank_slices(slices, query, page.title)
     outline, used = [], 200
+    parts = answer.pick(ranked, stems, query) if query.strip() else []
+    if len(parts) > 1:
+        best = answer.join(parts, answer.slice_id(parts))
+        outline.append({"slice_id": best["slice_id"], "kind": best["kind"],
+                        "title": "Best passages for this query: " + outline_title(ranked[0], query),
+                        "tokens": len(best["content"]) // 4 + 1})
     for s in ranked[:MAX_OUTLINE]:
-        item = {"slice_id": s["slice_id"], "kind": s["kind"], "title": s["title"],
+        item = {"slice_id": s["slice_id"], "kind": s["kind"], "title": outline_title(s, query),
                 "tokens": len(s["content"]) // 4 + 1}
         cost = len(json.dumps(item)) + 2
         if used + cost > 60_000:
@@ -863,7 +1006,12 @@ def inspect(req):
 
 def open_slice(req):
     page, slices = load(req["url"], use_cache=True)
-    for s in slices:
+    if req["slice_id"].startswith(answer.PREFIX):
+        parts = answer.find_parts(slices, req["slice_id"])
+        slices_to_check = [answer.join(parts, req["slice_id"])] if parts else []
+    else:
+        slices_to_check = slices
+    for s in slices_to_check:
         if s["slice_id"] == req["slice_id"]:
             return {"slice_id": s["slice_id"], "kind": s["kind"], "content": s["content"],
                     "date": page.date, "warnings": warnings_for(page, slices, s)}
