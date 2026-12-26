@@ -141,6 +141,64 @@ class Size(unittest.TestCase):
         body = s(1, "Each tenant runs in a sandbox; seccomp and namespaces keep tenants apart.")
         self.assertEqual(server.role_facts([toc, body], "wall"), [1])
 
+    def role_passage(self, body, query, role):
+        url = "https://w.test/p"
+        server.PAGE_CACHE.clear(), server.ROLE_FOCUS.clear()
+        server.remember_role([hit(url)], role)
+        with mock.patch.object(server, "fetch", return_value=body), mock.patch.object(server, "you_contents", return_value=None):
+            first = server.inspect({"url": url, "query": query})["outline"][0]["slice_id"]
+            return server.open_slice({"url": url, "slice_id": first})["content"]
+
+    def test_plan_price_comes_before_the_price_of_its_parts(self):
+        parts = "".join(f"<h2>{n}</h2><table><tr><th></th><th>Free plan</th><th>Paid plan</th></tr>" + "".join(
+            f"<tr><td>{n} unit {i} per month</td><td>{i},000 free per month</td><td>{i} million included, + $0.{i}0/million per month</td></tr>" for i in range(1, 9))
+            + "</table>" for n in ("Lamps", "Oils", "Wicks", "Jars", "Trays", "Crates", "Racks", "Pumps", "Tanks"))
+        body = ("<h1>Pricing</h1><p>Example pricing</p><p>The Harrow paid plan has a minimum charge of $7 per month for an account.</p>"
+                "<h2>Harrow</h2><p>10 million calls included per month, then $0.44 per million.</p>" + parts)
+        got = self.role_passage(body, "Harrow paid plan", "finance")
+        self.assertIn("minimum charge of $7", got)
+        self.assertIn("$0.44", got)
+
+    def test_promise_not_to_share_is_returned_to_security(self):
+        filler = "".join(f"<h2>Layer {i}</h2><p>" + f"Sandbox and seccomp layer {i} adds isolation and namespaces for every guest. " * 12 + "</p>" for i in range(12))
+        body = "<h1>Harrow security</h1>" + filler + "<h2>Reuse</h2><p>Rooms are never reused across customers.</p>"
+        self.assertIn("never reused across customers", self.role_passage(body, "Harrow review", "security"))
+
+    def test_limit_stated_in_a_sentence_beats_setup_steps(self):
+        steps = "".join(f"<h2>{n}</h2><p>" + f"To configure memory limits with {n}, open the page, select the memory and CPU limits, then save. " * 9 + "</p>"
+                        for n in ("Console", "Shell", "Template", "Script", "Plan", "Batch", "Panel"))
+        body = ("<h1>Configure memory limits</h1><h2>Set limits</h2><p>By default, the memory allocated to each room is\n384 MiB.</p>" + steps
+                + "<h2>Largest size</h2><p>The maximum amount of memory you can configure is\n48 gibibyte (48 Gi).</p>")
+        got = self.role_passage(body, "Harrow review", "engineering")
+        self.assertIn("384 MiB", got)
+        self.assertIn("48 gibibyte", got)
+        self.assertTrue(server.APART.search("Each room is protected (sandboxed) from every\nother room."))
+        self.assertTrue(server.APART.search("Walls prevent a guest from reading what is in the next room."))
+        self.assertFalse(server.APART.search("Copy the file from the other room."))
+
+    def test_earlier_edition_follows_the_one_asked_for(self):
+        site = "https://harrow.org/{}.harrow-{}.0.pdf"
+        pages = [hit(site.format(y, v), f"Harrow {y} proceedings") for y in (2026, 2025, 2024) for v in ("long", "short")]
+        with mock.patch.object(server, "you_search", return_value=pages), server.ThreadPoolExecutor(3) as pool:
+            ask = lambda q: [r["url"] for r in server.front_matter(pool, q, pages, server.time.time() + 5)]
+            before = ask("Harrow proceedings of the edition before the most recent: papers accepted")
+            newest = ask("most recent Harrow proceedings: papers accepted")
+        self.assertEqual(before[:3], [site.format(2025, "long"), site.format(2025, "short"), site.format(2024, "long")])
+        self.assertEqual(len(before), len(set(before)))
+        self.assertTrue(all("2026" in u for u in newest[:2]))
+
+    def test_limits_said_in_plain_words_are_recognised(self):
+        for said in ("Each room can use up to 256 MB of memory.", "Calls default to 45 seconds of CPU time.", "Code can run for up to 20 minutes in one call."):
+            self.assertTrue(server.STATED_LIMIT.search(said), said)
+        for other in ("The team grew up to 40 people.", "Read up to page 12 first.", "You can save up to 30% a year."):
+            self.assertFalse(server.STATED_LIMIT.search(other), other)
+        tables = "".join(f"<h2>Part {i}</h2><table><tr><th>Limit</th><th>Value</th></tr><tr><td>Quota {i}</td><td>{i}0 MB</td></tr></table>" for i in range(1, 10))
+        body = "<h1>Limits</h1><h2>Rooms</h2><p>Each room can use up to 256 MB of memory.</p>" + tables + "<h2>Calls</h2><p>Calls default to 45 seconds of CPU time.</p>"
+        got = self.role_passage(body, "Harrow review", "engineering")
+        self.assertIn("256 MB", got)
+        self.assertIn("45 seconds", got)
+        self.assertIn("10 MB", got)
+
     def test_every_page_of_a_long_pdf_is_read(self):
         import io
         import pdftext
@@ -158,6 +216,28 @@ class Size(unittest.TestCase):
         self.assertTrue(ordering.names_parties("https://c.test/opinion/77/ada-v-quill-corporation/", q))
         self.assertFalse(ordering.names_parties("https://c.test/opndir/071317P.pdf", q))
         self.assertTrue(ordering.is_ruling("https://j.test/415/f3d/1303/ada-v-quill", q))
+
+    def test_ruling_behind_a_details_page(self):
+        q = "Ada v. Quill Corp., 415 F.3d 1303 (Fed. Cir. 2031) claim"
+        base, pad = "https://www.papers.gov/", " The panel affirms." * 200
+        package = hit(base + "app/details/USCOURTS-ca99-31-00007", "31-7 - Ada v. Quill Corp. - Content Details")
+        court = hit(base + "2031-7-ada-v-quill-corp/", "31-7: ADA V. QUILL CORP., Precedential")
+        others = [hit(f"https://c.test/opinion/{n}/ada-v-quill-corp/", "Ada v. Quill Corp.") for n in (1, 2)]
+        ruling = "Ada, Petitioner, v. Quill Corp. Decided 2031."
+        for page, pdf in ((package, base + "content/pkg/USCOURTS-ca99-31-00007/pdf/USCOURTS-ca99-31-00007-0.pdf"), (court, base + "orders/31-7.pdf")):
+            for text, found in ((ruling + pad, True), (ruling, False), ("Bo v. Cy 2031" + pad, False), (ruling.replace("2031", "2030") + pad, False)):
+                shown = server.Page(base)
+                shown.links = [[base + "about", "About"], [base + "orders/31-7.pdf", "Opinion"]]
+                with server.ThreadPoolExecutor(2) as pool, mock.patch.object(server, "load", return_value=(shown, [{"content": text[:20]}] + [{"content": "Counsel for the parties."}] * 9 + [{"content": text[20:]}])):
+                    got = server.by_content(pool, q, others, server.time.time() + 5, "Ada v. Quill Corp. opinion", [page])
+                self.assertEqual(pdf in [r["url"] for r in got[:2]], found, text[:50])
+        self.assertEqual(ordering.official_file("https://c.test/app/details/USCOURTS-ca99-31-00007"), "")
+
+    def test_second_search_names_the_court(self):
+        self.assertEqual(server.subject_search("Ada v. Quill Corp., 415 F.3d 1303 (Fed. Cir. 2031) claim"), "Ada v. Quill Corp. Federal Circuit 2031 opinion")
+        self.assertEqual(server.subject_search("Ada v. Quill, 536 F.3d 853 (8th Cir. 2031) claim"), "Ada v. Quill 8th Circuit 2031 opinion")
+        self.assertEqual(server.subject_search("Ada v. Quill, 536 F.3d 853 claim"), "Ada v. Quill 536 F.3d 853 opinion")
+        self.assertEqual(server.subject_search("Ada v. Quill, 384 U.S. 436 (1966) claim"), "")
 
     def test_original_designer_is_the_eldest(self):
         son, wife, father = (hit(f"https://a.test/w/{n}_Quill", n) for n in ("Bo", "Cy", "Ada"))

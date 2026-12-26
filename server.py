@@ -993,8 +993,11 @@ def subject_search(query):
     """A second search, for the page about the event or thing itself, which often holds the full table or the origin."""
     if ordering.cites_case(query):
         name = re.match(r"[^,(]*?(?=,| \d)", query)
-        return "" if re.search(r"\d U\.? ?S\.? \d", query) or not name else " ".join(
-            [name[0], ordering._CITATION.search(query)[0], "opinion"])
+        if re.search(r"\d U\.? ?S\.? \d", query) or not name:
+            return ""
+        # A court's own page gives its name and the year; only publishers' copies carry the citation.
+        court = ordering.appeal_court(query)
+        return " ".join([name[0], *(court or [ordering._CITATION.search(query)[0]]), "opinion"])
     if releases.wanted(query) or ordering.asks_birth(query):
         return ""
     if ordering.asks_for_rows(query):
@@ -1010,9 +1013,10 @@ def by_content(pool, query, results, deadline, thing="", own=()):
     if article:
         article = next((r for r in results if r["url"] == article["url"]), article)
     if ordering.cites_case(query):
-        results = ordering.unique(results + [r for r in own if ordering.is_ruling(r["url"], query)])
+        filed = official_copy(pool, query, results + list(own), deadline)
+        results = ordering.unique(results + [r for r in own if ordering.is_ruling(r["url"], query)] + filed)
         for r in results:
-            if ordering.is_ruling(r["url"], query):
+            if ordering.is_ruling(r["url"], query) or r in filed:
                 r["trust"] = 0.85
             else:
                 r["trust"] = min(r["trust"], 0.5)
@@ -1088,6 +1092,27 @@ def by_content(pool, query, results, deadline, thing="", own=()):
     return ordering.unique(results)[:10]
 
 
+def official_copy(pool, query, results, deadline):
+    """The ruling behind a government details page, once its text has been read and names both parties."""
+    for r in results:
+        here = urlparse(r["url"])
+        if not (here.hostname or "").endswith(".gov") or here.path.lower().endswith(".pdf") or not ordering.both_sides(r["title"], query):
+            continue
+        read = lambda u: pool.submit(load, u, True, None, False).result(timeout=max(0.1, min(5, deadline - time.time())))
+        try:
+            url = ordering.official_file(r["url"]) or next(
+                u for u, _ in read(r["url"])[0].links if urlparse(u).path.lower().endswith(".pdf") and urlparse(u).hostname == here.hostname)
+            _, slices = read(url)
+        except Exception:  # no file on the page, or it could not be read in time
+            continue
+        # The date stands after the names of the lawyers, which can fill a page or two.
+        opening, court = " ".join(s["content"] for s in slices[:15]), ordering.appeal_court(query)
+        # A correction slip or an earlier ruling between the same parties is not the one cited.
+        if _size((None, slices)) > 3000 and ordering.both_sides(opening, query) and (not court or court[1] in opening):
+            return [safe_result({**r, "url": url, "why": "The ruling as published by the government. " + r["why"][:200]})]
+    return []
+
+
 def says_named(pool, pages, deadline):
     """Of several pages about one thing, the first that says whom or what it is named after."""
     loads = [(r, pool.submit(load, r["url"], True)) for r in pages]
@@ -1101,17 +1126,26 @@ def front_matter(pool, query, results, deadline):
     years = [int(y) for r in results for y in re.findall(r"(?<!\d)20\d\d(?!\d)", r["url"] + " " + r["title"]) if int(y) <= date.today().year]
     if not years or answer.as_of(query) is None:
         return results
-    year = max(years) - bool(re.search(r"\b(?:previous|before|prior|preceding)\b", query, re.I))
+    earlier = bool(re.search(r"\b(?:previous|before|prior|preceding)\b", query, re.I))
+    year = max(years) - earlier
     name = " ".join(re.findall(r"\b[A-Z][A-Za-z]*\b", query)[:4])
     asks = [f"{name} {year} program chairs message papers accepted main conference findings",
             f"{name} {year} proceedings long papers front matter pdf"]
+    if earlier:  # one more edition back, so that the numbers can be compared
+        asks.append(f"{name} {year - 1} proceedings front matter pdf papers accepted main conference")
     more = [pool.submit(you_search, q) for q in asks]
     wait(more, timeout=max(0.1, min(5, deadline - time.time())))
     pool_of = ordering.unique(hops.interleave([f.result() for f in more if f.done() and not f.exception()] + [results], 30))
-    this = [r for r in pool_of if str(year) in r["url"] and releases.official(r["url"], query)]
-    books = [r for r in this if re.search(r"(?<!\d)0\.pdf$|front|preface|proceedings[^/]*\.pdf$", r["url"], re.I)]
-    books.sort(key=lambda r: "findings" in r["url"])
-    return (books[:2] + [r for r in this if r not in books] + [r for r in results if r not in this])[:10]
+
+    def of(y):
+        this = [r for r in pool_of if str(y) in r["url"] and releases.official(r["url"], query)]
+        books = [r for r in this if re.search(r"(?<!\d)0\.pdf$|front|preface|proceedings[^/]*\.pdf$", r["url"], re.I)]
+        return this, sorted(books, key=lambda r: "findings" in r["url"])
+    this, books = of(year)
+    back = [safe_result({**r, "why": f"The {year - 1} edition, one before {year}, for comparison. " + r["why"][:200]})
+            for r in of(year - 1)[1][:1]] if earlier and books else []
+    seen = {r["url"] for r in books[:2] + back}
+    return (books[:2] + back + [r for r in this + [r for r in results if r not in this] if r["url"] not in seen])[:10]
 
 
 def prize_pages(pool, query, results, deadline):
@@ -1324,7 +1358,16 @@ STATEMENT = re.compile(r"(?im)^[\s$|]*total (?:current )?assets\b")
 UNIT_PRICE = re.compile(r"[$€£]\s?0\.\d+")
 CEILING = re.compile(r"\b(?:maximum|max|up to|limit)\b[^\n]{0,80}?\d|\d[^\n]{0,40}\b(?:maximum|limit)\b", re.I)
 BARRIER = re.compile(r"\bseccomp\b|\bnamespaces?\b|\bisolat\w+|\bsandbox\w*|\bmicro-?VMs?\b|\bhypervisor|\bvirtuali[sz]\w+|\bV8\b", re.I)
+# A promise that one customer's environment never serves another
+UNSHARED = re.compile(r"\b(?:never|not|cannot|can't|isn't|aren't)\s+(?:be\s+)?(?:shared|re-?used)\s+(?:across|between|among|with|by)\b", re.I)
+APART = re.compile(r"\b(?:isolated|protected|separated|sandboxed)\b[^.]{0,30}?\bfrom\s+(?:every|each|all|any)?\s*other\b"
+                   r"|\bprevents?\b[^.]{0,40}?\bfrom\s+(?:accessing|reading|seeing)\b", re.I)
+# "By default, each room gets 512 MiB", "The maximum you can configure is 32 GiB"
+STATED_LIMIT = re.compile(r"(?:\b(?:by\s+default|the\s+default|the\s+(?:maximum|minimum))\b[^.|]{0,140}?\b(?:is|are|gets?|to|of)\s+(?:up\s+to\s+)?"
+                          r"|\b(?:can|may)\s+(?:run|use|consume|have|handle|last|take)\b[^.|]{0,40}?\bup\s+to\s+|\bdefaults?\s+to\s+)\d[\d,.]*\s*"
+                          r"(?:[KMGT]i?B|[KMGT]i|(?:kilo|mega|giga|tera|kibi|mebi|gibi|tebi)bytes?|seconds?|minutes?|hours?|v?CPUs?|requests?|concurrent|instances?)\b", re.I)
 CONTENTS_LINE = re.compile(r"(?:\.\s?){5,}\s*\d+")  # "Encryption ........ 12" in a table of contents
+BASE_CHARGE = re.compile(r"\b(?:minimum (?:monthly )?(?:charge|fee|spend)|(?:base|monthly|subscription|platform) (?:fee|charge|price))\b[^\n.]{0,40}?[$€£]\s?\d", re.I)
 FREE = re.compile(r"\b(?:free|included)\b[^\n]{0,60}\d|\d[^\n]{0,60}\b(?:free|included)\b|\$\d+[^\n]{0,20}\bper month\b", re.I)
 QUOTA = re.compile(r"\b(?:memory|time-?out|duration|concurren\w+|payload|requests?|CPU|storage|size)\b[^\n]{0,90}\d", re.I)
 WORKED = re.compile(r"\bexamples?\b|\bsuppose\b|\blet's assume\b|\btotal (?:monthly )?(?:charges|cost)|\bmonthly [\w ]{1,30}charges\b", re.I)
@@ -1338,13 +1381,21 @@ def role_facts(slices, kind):
         if answer.is_menu(text) or len(CONTENTS_LINE.findall(text)) >= 2:
             continue
         if kind == "price":
-            fits = (UNIT_PRICE.search(text) or FREE.search(text)) and not WORKED.search(s_text(s))
+            fits = (BASE_CHARGE.search(text) and not WORKED.search(s["title"])
+                    or (UNIT_PRICE.search(text) or FREE.search(text)) and not WORKED.search(s_text(s)))
         elif kind == "limit":
-            fits = s["kind"] == "table" and QUOTA.search(text)
+            fits = s["kind"] == "table" and QUOTA.search(text) or STATED_LIMIT.search(text)
         else:
-            fits = kind == "wall" and len(set(BARRIER.findall(text.lower()))) >= 2
+            fits = kind == "wall" and (len(set(BARRIER.findall(text.lower()))) >= 2 or UNSHARED.search(text) or APART.search(text))
         if fits:
             out.append(i)
+    if kind == "price":  # what the plan itself costs comes before the price of any one part
+        out.sort(key=lambda i: not BASE_CHARGE.search(slices[i]["content"]))
+    if kind == "wall":
+        out.sort(key=lambda i: not UNSHARED.search(slices[i]["content"]))
+    if kind == "limit":  # limits stated in a sentence are added to the tables; they never take a table's place
+        said = [i for i in out if STATED_LIMIT.search(slices[i]["content"]) and slices[i]["kind"] != "table"]
+        return [i for i in out if i not in said][:8] + said[:5]
     return out[:8]
 
 
@@ -1408,6 +1459,8 @@ def rank_slices(slices, query, page_title=""):
     capped = {"limit", "memory", "quota"} <= set(q_tokens) or re.search(r"\blimits memory CPU quotas\b", query)
     walls = "security isolation" in query
     key_facts = role_facts(slices, "price" if priced else "limit" if capped else "wall" if walls else "")
+    # On a page that prices several products, a section headed by the name asked about beats its neighbours.
+    named_part = {i for i in key_facts if set(docs[i][4]) and set(docs[i][4]) <= set(stems(roles.without_focus(query)))} if priced else set()
 
     def score_one(idx, s):
         tf_map, dl, title_set = docs[idx][:3]
@@ -1428,7 +1481,7 @@ def rank_slices(slices, query, page_title=""):
             if any(w in tf_map or w in title_set for w in others):
                 matched_idf += meaning.RELATED * idf[t]
                 bm25 += meaning.RELATED * idf[t]
-        if matched_idf == 0.0:
+        if matched_idf == 0.0 and idx not in key_facts:
             return 0.0
         score = bm25 * (0.5 + 0.5 * (matched_idf / total_idf))
         # Exact phrase and bigram bonuses.
@@ -1468,7 +1521,16 @@ def rank_slices(slices, query, page_title=""):
         if priced and len(PRICE.findall(s["content"])) >= 2:
             score += 0.6 * total_idf
         if idx in key_facts:
-            score += 1.6 * total_idf
+            score += (0.6 if named_part and idx not in named_part and not BASE_CHARGE.search(s["content"]) else 1.6) * total_idf
+            if priced and BASE_CHARGE.search(s["content"]):
+                score += 1.5 * total_idf
+            if walls and UNSHARED.search(s["content"]):
+                score += 1.5 * total_idf
+            # Said in plain words; a passage that also names the techniques already scores for them below.
+            if walls and APART.search(s["content"]):
+                score += (1.7 if len(set(BARRIER.findall(s["content"].lower()))) < 2 else 1.0) * total_idf
+            if walls and BARRIER.search(s["title"]):  # the section about the barrier itself
+                score += 0.8 * total_idf
             if walls:  # the passage naming most of the barriers explains them
                 score += 0.4 * total_idf * min(5, len(set(BARRIER.findall(s["content"].lower()))))
         if capped and CEILING.search(s["content"]):
@@ -1511,7 +1573,7 @@ def outline_title(s, query):
     return f"{s['title']}: {best[:90].strip()}" if best and top >= 1 else s["title"]
 
 
-ROLE_BUDGET = 5200  # characters; a role needs several separate figures from one page, not one passage
+ROLE_BUDGET = 5600  # characters; a role needs several separate figures from one page, not one passage
 SMALL_PAGE = 70_000  # characters; below this a whole table is a large share of the page
 
 
