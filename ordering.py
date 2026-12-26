@@ -111,7 +111,14 @@ def is_ruling(url, query):
     if party and re.search(r"/opinion/\d+/", p.path) and party[1].lower() in p.path.lower():
         return True
     cited = _CITATION.search(query)
-    return bool(cited) and bool(re.search(rf"(?<!\d){cited[1]}(?:[^/]{{0,12}}?|/)0*{cited[2]}(?!\d)", p.path))
+    return bool(cited) and bool(re.search(rf"(?<!\d){cited[1]}(?:[^/]{{0,12}}?|/(?:f[23]d/|f\.[23]d/)?)0*{cited[2]}(?!\d)", p.path))
+
+
+def names_parties(url, query):
+    """True when the address spells out both sides, as /ada-v-quill/ does."""
+    sides = re.match(r"\W*([A-Z][\w'-]+)[^,(]*? v\. ([A-Z][\w'-]+)", query)
+    path = urlparse(url).path.lower()
+    return bool(sides) and bool(re.search(rf"{re.escape(sides[1].lower())}[\w-]*?-v-[\w-]*?{re.escape(sides[2].lower())}", path))
 
 
 def cites_case(query):

@@ -215,7 +215,7 @@ def _spans(rows):
     return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
 
 
-def pick(ranked, stems, query):
+def pick(ranked, stems, query, budget=BUDGET):
     """Best passage first, then the ones that add query words it lacks, then its continuation."""
     want = set(stems(query))
     # The bare header of a site says nothing about the question.
@@ -225,12 +225,17 @@ def pick(ranked, stems, query):
 
     def add(s):
         nonlocal used
-        if s in chosen or used + len(s["content"]) > BUDGET:
+        if s in chosen or used + len(s["content"]) > budget:
             return
         chosen.append(s)
         used += len(s["content"])
         covered.update(want & set(stems(s["content"])))
 
+    # Proceedings and reports name their edition only on the first page.
+    if re.search(r"\bproceedings\b", query, re.I):
+        for s in ranked:
+            if s["slice_id"] in ("s0", "s1") and re.search(r"\b(?:19|20)\d\d\b|\bannual\b", s["content"], re.I) and len(s["content"]) < 700:
+                add(s)
     for s in ranked[:3]:
         add(s)
     for s in ranked[3:12]:

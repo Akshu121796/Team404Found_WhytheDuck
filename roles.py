@@ -24,6 +24,19 @@ def focus(role):
     return ""
 
 
+_SUBJECT = ((r"financ|account|budget|procure|purchas|cfo|buyer", r"pric|cost|billing|free.tier"),
+            (r"secur|complian|privacy|risk|ciso|audit", r"secur|isolat|encrypt|harden|complian|trust|sandbox"),
+            (r"engineer|develop|architect|devops|sre|program|technical", r"limit|quota|memory|cpu|config|timeout|concurren|scal"))
+
+
+def on_subject(text, role):
+    """True when an address or title names the role's own subject. Roles without a known subject fit every page."""
+    for pattern, subject in _SUBJECT:
+        if role and re.search(pattern, role, re.I):
+            return bool(re.search(subject, text, re.I))
+    return True
+
+
 def query_for(query, role):
     """'launch review' is a meeting, not a request for customer reviews."""
     terms = focus(role)

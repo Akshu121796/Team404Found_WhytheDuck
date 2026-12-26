@@ -112,6 +112,53 @@ class Size(unittest.TestCase):
         self.assertEqual(set(find("code registry VX-8 id", [a, b], {a: row})), {a, b})
 
 
+    def test_page_serves_the_role_that_ranked_it_highest(self):
+        """Agents run every role's search first and open the pages afterwards."""
+        server.ROLE_FOCUS.clear()
+        price, wall = hit("https://a.test/pricing", "P"), hit("https://a.test/security", "S")
+        server.remember_role([price], "finance")
+        server.remember_role([wall, price], "security")
+        self.assertIn("pricing", server.role_focus(price["url"]))
+        self.assertIn("isolation", server.role_focus(wall["url"]))
+        server.ROLE_FOCUS.clear()
+
+    def test_price_list_comes_before_worked_examples(self):
+        shown = ("<h1>Lamp pricing</h1><h2>Example</h2><p>Suppose you light 9 lamps: 9 x $0.20 = $1.80 in total.</p>"
+                 "<h2>Rates</h2><p>Each lamp-hour costs $0.0042, first 700 hours free per month.</p>"
+                 + "<h2>Care</h2>" + "<p>Wipe every lamp with a dry cloth before you light it again.</p>" * 60)
+        server.PAGE_CACHE.clear()
+        server.remember_role([hit("http://l.test/pricing", "P")], "finance")
+        with mock.patch.object(server, "fetch", return_value=shown), mock.patch.object(server, "you_contents", return_value=None):
+            _, slices = server.load("http://l.test/pricing", True)
+            ranked = server.rank_slices(slices, "Velmora lamps " + server.role_focus("http://l.test/pricing"))
+        place = {k: next(i for i, s in enumerate(ranked) if k in s["content"]) for k in ("$0.0042", "$1.80")}
+        self.assertLess(place["$0.0042"], place["$1.80"])
+        server.ROLE_FOCUS.clear()
+
+    def test_contents_page_is_no_evidence(self):
+        s = lambda i, text: {"slice_id": f"s{i}", "kind": "section", "title": "Page", "content": text}
+        toc = s(0, "Isolation and namespaces ........ 12\nSandbox and seccomp ........ 14")
+        body = s(1, "Each tenant runs in a sandbox; seccomp and namespaces keep tenants apart.")
+        self.assertEqual(server.role_facts([toc, body], "wall"), [1])
+
+    def test_every_page_of_a_long_pdf_is_read(self):
+        import io
+        import pdftext
+        from pypdf import PdfWriter
+        w = PdfWriter()
+        for _ in range(60):
+            w.add_blank_page(200, 200)
+        data = io.BytesIO()
+        w.write(data)
+        self.assertEqual([n for n, _ in pdftext.page_texts(data.getvalue(), 300)], list(range(1, 61)))
+        self.assertEqual(len(pdftext.page_texts(data.getvalue(), 20)), 20)
+
+    def test_ruling_that_names_the_parties(self):
+        q = "Ada v. Quill Corp., 415 F.3d 1303 (Fed. Cir. 2031) claim"
+        self.assertTrue(ordering.names_parties("https://c.test/opinion/77/ada-v-quill-corporation/", q))
+        self.assertFalse(ordering.names_parties("https://c.test/opndir/071317P.pdf", q))
+        self.assertTrue(ordering.is_ruling("https://j.test/415/f3d/1303/ada-v-quill", q))
+
     def test_original_designer_is_the_eldest(self):
         son, wife, father = (hit(f"https://a.test/w/{n}_Quill", n) for n in ("Bo", "Cy", "Ada"))
         text = {son["url"]: "Bo Quill, born 4 May 1837.", wife["url"]: "Cy Quill, born 2 May 1843.", father["url"]: "Ada Quill, born 1 June 1806."}
