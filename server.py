@@ -10,6 +10,7 @@ from urllib.request import Request, urlopen
 
 ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 YDC_SEARCH_URL = "https://ydc-index.io/v1/search"
+YDC_CONTENTS_URL = "https://ydc-index.io/v1/contents"
 INJECTION = re.compile(r"(ignore (all |any )?(previous|prior|above) instructions|"
                        r"disregard .{0,30}instructions|system prompt|you are now)", re.I)
 VOID = {"br", "hr", "img", "input", "meta", "link", "source", "wbr", "area", "base",
@@ -296,14 +297,12 @@ def iso_date(text):
     return m.group(0) if m else None
 
 
-def user_agent_for(url):
-    host = (urlparse(url).hostname or "").lower()
-    if host == "sec.gov" or host.endswith(".sec.gov"):
-        email = (get_api_key("SEC_EMAIL") or get_api_key("CONTACT_EMAIL")
-                 or get_api_key("USER_AGENT_EMAIL") or get_api_key("EMAIL"))
-        if email:
-            return f"AgentSearch/1.0 ({email})"
-    return "agent-search-starter"
+def user_agent_for(url=None):
+    email = (get_api_key("SEC_EMAIL") or get_api_key("CONTACT_EMAIL")
+             or get_api_key("USER_AGENT_EMAIL") or get_api_key("EMAIL"))
+    if email:
+        return f"AgentSearch/1.0 ({email})"
+    return "AgentSearch/1.0"
 
 
 def fetch(url):
@@ -311,13 +310,129 @@ def fetch(url):
         raise ValueError("Only http and https URLs are allowed.")
     req = Request(url, headers={"User-Agent": user_agent_for(url)})
     try:
-        with urlopen(req, timeout=15) as r:
+        with urlopen(req, timeout=8) as r:
+            ctype = (r.headers.get_content_type() or "").lower()
+            if ctype and not (ctype.startswith("text/") or "html" in ctype or "xml" in ctype or ctype == "application/json"):
+                raise ValueError(f"Unsupported content type: {ctype}")
             return r.read(MAX_FETCH_BYTES).decode(r.headers.get_content_charset() or "utf-8", "replace")
     except HTTPError as e:
         host = (urlparse(url).hostname or "").lower()
         if e.code == 403 and (host == "sec.gov" or host.endswith(".sec.gov")):
             raise RuntimeError("sec.gov returned HTTP 403; set SEC_EMAIL in env or .env for User-Agent.") from None
         raise
+
+
+def _parse_html_safe(url, html_text):
+    page = Page(url)
+    try:
+        page.feed(html_text)
+        page.close()
+        return page, page.finished()
+    except Exception:
+        # Bad or malformed HTML must never crash: strip tags into clean plain text slices.
+        cleaned = re.sub(r"(?is)<(script|style|noscript|template)\b.*?</\1>", " ", html_text)
+        cleaned = re.sub(r"(?s)<[^>]+>", "\n", cleaned)
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in cleaned.splitlines() if ln.strip()]
+        fallback = Page(url)
+        fallback.slices = [{"kind": "section", "title": "Content", "parts": ["\n".join(lines)],
+                            "rows": None, "header": [], "caption": ""}]
+        return fallback, fallback.finished()
+
+
+def _markdown_to_page(url, md, title="", page_date=None):
+    page = Page(url)
+    page.title = (title or "").strip()
+    page.date = iso_date(page_date or "")
+    page.slices = []
+    heading = title.strip() or "Introduction"
+    cur_lines = []
+    table_lines = []
+
+    def flush_text():
+        nonlocal cur_lines
+        if cur_lines:
+            page.slices.append({"kind": "section", "title": heading, "parts": ["\n".join(cur_lines)],
+                                "rows": None, "header": [], "caption": ""})
+            cur_lines = []
+
+    def flush_table():
+        nonlocal table_lines
+        if table_lines:
+            parsed = []
+            for ln in table_lines:
+                cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+                if cells and all(re.fullmatch(r":?-+:?", c) for c in cells if c):
+                    continue
+                if any(cells):
+                    parsed.append((cells, _format_row(cells)))
+            if parsed:
+                hdrs, data = [], parsed
+                if len(parsed) > 1 and _is_header_like(parsed[0][0]):
+                    hdrs = [parsed[0][1]]
+                    data = parsed[1:]
+                page.slices.append({"kind": "table", "title": heading, "parts": [],
+                                    "rows": [line for _, line in data],
+                                    "header": hdrs, "caption": ""})
+            table_lines = []
+
+    for raw in (md or "").splitlines():
+        line = raw.strip()
+        hm = re.match(r"^#{1,4}\s+(.+)$", line)
+        if hm:
+            flush_table()
+            flush_text()
+            heading = hm.group(1).strip()
+            continue
+        if "|" in line and (line.startswith("|") or line.count("|") >= 2):
+            flush_text()
+            table_lines.append(line)
+            continue
+        flush_table()
+        if line:
+            cur_lines.append(line)
+    flush_table()
+    flush_text()
+    if not page.slices:
+        page.slices = [{"kind": "section", "title": heading, "parts": [""],
+                        "rows": None, "header": [], "caption": ""}]
+    return page, page.finished()
+
+
+def you_contents(url):
+    key = get_api_key("YDC_API_KEY")
+    if not key:
+        return None
+    if urlparse(url).scheme not in ("http", "https"):
+        return None
+    payload = json.dumps({"urls": [url], "formats": ["markdown", "html"], "crawl_timeout": 8}).encode("utf-8")
+    req = Request(YDC_CONTENTS_URL, data=payload, method="POST",
+                  headers={"X-API-Key": key, "Content-Type": "application/json",
+                           "User-Agent": user_agent_for(url)})
+    try:
+        with urlopen(req, timeout=10) as r:
+            data = json.loads(r.read(10_000_000).decode("utf-8", "replace"))
+    except Exception:
+        return None
+    results = data.get("results") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    if not results:
+        return None
+    item = results[0] if isinstance(results[0], dict) else {}
+    title = item.get("title") or ""
+    meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    page_date = meta.get("published_time") or meta.get("modified_time") or meta.get("date") or ""
+    md = (item.get("markdown") or "").strip()
+    html = (item.get("html") or "").strip()
+    if html:
+        page, slices = _parse_html_safe(url, html)
+        if not page.title:
+            page.title = title
+        if not page.date:
+            page.date = iso_date(page_date)
+        if sum(len(s["content"]) for s in slices) >= 100 or not md:
+            return page, slices
+    if md:
+        return _markdown_to_page(url, md, title=title, page_date=page_date)
+    return None
 
 
 def load(url, use_cache=False):
@@ -327,10 +442,34 @@ def load(url, use_cache=False):
             if hit is not None:
                 PAGE_CACHE.move_to_end(url)
                 return hit
-    page = Page(url)
-    page.feed(fetch(url))
-    page.close()
-    slices = page.finished()
+    raw_html = None
+    fetch_err = None
+    try:
+        raw_html = fetch(url)
+    except Exception as e:
+        fetch_err = e
+
+    page = slices = None
+    if raw_html is not None:
+        p = Page(url)
+        try:
+            p.feed(raw_html)
+            p.close()
+            page, slices = p, p.finished()
+        except Exception as e:
+            fetch_err = e
+            fb = you_contents(url)
+            if fb is not None:
+                page, slices = fb
+            else:
+                page, slices = _parse_html_safe(url, raw_html)
+    else:
+        fb = you_contents(url)
+        if fb is not None:
+            page, slices = fb
+        else:
+            raise fetch_err
+
     if use_cache:
         with CACHE_LOCK:
             PAGE_CACHE[url] = (page, slices)
@@ -375,7 +514,7 @@ def you_search(query, max_age=None):
     payload = json.dumps({"query": query, "count": 5}).encode("utf-8")
     req = Request(YDC_SEARCH_URL, data=payload, method="POST",
                   headers={"X-API-Key": key, "Content-Type": "application/json",
-                           "User-Agent": "agent-search-starter"})
+                           "User-Agent": user_agent_for()})
     try:
         with urlopen(req, timeout=12) as r:
             data = json.loads(r.read(2_000_000).decode("utf-8", "replace"))
