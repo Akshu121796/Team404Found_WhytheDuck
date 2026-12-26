@@ -38,6 +38,17 @@ def as_of(query):
     return max(given) if given else date.today()
 
 
+_SPLIT = re.compile(r"(?<=[.!?;])[\"'”’)]*\s+(?=[A-Z\"'“‘(\[])")
+
+
+def closest_sentence(content, stems, idf):
+    """The share of the query's weight found in its best single sentence; lines wrapped by a PDF are rejoined."""
+    total = sum(idf.values()) or 1.0
+    text = re.sub(r"\s+", " ", content)
+    return max((sum(idf[t] for t in idf.keys() & set(stems(p))) / total for p in _SPLIT.split(text) if 30 < len(p) < 900),
+               default=0.0)
+
+
 def recency(text, day, query):
     """1 for something dated just before the day asked about, falling to 0; later dates do not count."""
     gaps = [(day - d).days for d in dates(text) if d <= day]
@@ -82,9 +93,81 @@ def is_menu(content):
     return short / len(lines) > 0.75
 
 
+def rows_for(content, stems, joined):
+    """{label: line numbers} for rows whose label is in the query, in a table or a list with one cell per line."""
+    lines, out = content.splitlines(), {}
+    for i, line in enumerate(lines):
+        if "|" in line:
+            labels, size = [label for label, _ in row_labels(line)], 1
+        else:
+            size = 1
+            while i + size < len(lines) and re.fullmatch(r"\s*(?:[\d.,%+−–-]+)\s*", lines[i + size]):
+                size += 1
+            labels = [line] if size > 2 else []
+        for label in labels:
+            toks = stems(label)
+            if toks and not all(t.isdigit() for t in toks) and f" {' '.join(toks)} " in joined:
+                out.setdefault(" ".join(toks), set()).update(range(i, i + size))
+    return out
+
+
+def _header(content):
+    """Line numbers that name the columns: up to the first line of figures."""
+    lines = content.splitlines()
+    if any("|" in ln for ln in lines):
+        return {next(i for i, ln in enumerate(lines) if "|" in ln)}
+    first = next((i for i, ln in enumerate(lines) if re.fullmatch(r"\s*[\d-]+\s*", ln)), 0)
+    return set(range(min(first, 30)))
+
+
+def pick_rows(ranked, stems, query):
+    """For a page that is mostly one table: just the rows asked for, not the whole page."""
+    joined = " " + " ".join(stems(query)) + " "
+    groups = {}
+    for s in ranked[:8]:
+        groups.setdefault(s["title"], [])
+    for s in sorted(ranked, key=lambda s: int(s["slice_id"][1:])):
+        if s["title"] in groups:
+            groups[s["title"]].append(s)
+    best, most = [], 0
+    for group in groups.values():
+        hits = [(s, rows_for(s["content"], stems, joined)) for s in group]
+        labels = {label for _, h in hits for label in h}
+        if len(labels) <= most or sum(len(s["content"].splitlines()) for s in group) < 9:
+            continue
+        kept = [(s, set().union(*h.values()) if h else set()) for s, h in hits]
+        start = next(i for i, (_, rows) in enumerate(kept) if rows)
+        if "|" not in kept[start][0]["content"]:
+            start = 0
+        kept[start] = (kept[start][0], kept[start][1] | _header(kept[start][0]["content"]))
+        parts = []
+        for s, rows in kept:
+            if rows:
+                lines = s["content"].splitlines()
+                parts.append(dict(s, content="\n".join(lines[i] for i in sorted(rows)),
+                                  slice_id=s["slice_id"] + ":" + _spans(rows)))
+        if len(slice_id(parts)) <= 200:
+            best, most = parts, len(labels)
+    return best
+
+
+def _spans(rows):
+    """{3, 4, 5, 9} as '3-5,9'."""
+    out = []
+    for r in sorted(rows):
+        if out and r == out[-1][1] + 1:
+            out[-1][1] = r
+        else:
+            out.append([r, r])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
+
+
 def pick(ranked, stems, query):
     """Best passage first, then the ones that add query words it lacks, then its continuation."""
     want = set(stems(query))
+    # The bare header of a site says nothing about the question.
+    ranked = [s for s in ranked if not (s["slice_id"] == "s0" and len(s["content"]) < 200
+                                        and not want & set(stems(s["content"])))] or ranked
     chosen, used, covered = [], 0, set()
 
     def add(s):
@@ -130,5 +213,14 @@ def join(parts, wanted_id):
 def find_parts(slices, wanted_id):
     """The passages named by a combined ID, or [] if any is missing."""
     by_id = {s["slice_id"]: s for s in slices}
-    parts = [by_id.get("s" + n) for n in wanted_id[len(PREFIX):].split(".")]
+    parts = []
+    for name in wanted_id[len(PREFIX):].split("."):
+        n, _, keep = name.partition(":")
+        s = by_id.get("s" + n)
+        if s and keep:
+            lines = s["content"].splitlines()
+            spans = re.findall(r"(\d+)(?:-(\d+))?", keep[:200])
+            rows = [i for a, b in spans for i in range(int(a), min(int(b or a) + 1, len(lines)))]
+            s = dict(s, content="\n".join(lines[i] for i in rows)) if rows else None
+        parts.append(s)
     return parts if all(parts) else []

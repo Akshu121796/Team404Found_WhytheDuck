@@ -1,5 +1,5 @@
 """Starter engine for agent-search/1. Python standard library only."""
-import argparse, io, json, math, os, re, threading, time
+import argparse, io, json, logging, math, os, re, threading, time
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date
@@ -10,11 +10,15 @@ from urllib.parse import quote, urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
 import answer
+import evidence
 import guard
 import hops
+import login
+import releases
 import roles
 from guard import LIVE_MARK
 
+logging.getLogger("pypdf").setLevel(logging.CRITICAL)  # font notes bury the run output
 ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 YDC_SEARCH_URL = "https://ydc-index.io/v1/search"
 YDC_CONTENTS_URL = "https://ydc-index.io/v1/contents"
@@ -143,6 +147,7 @@ class Page(HTMLParser):
         self.tables = []
         self.heading = "Introduction"
         self.hidden_injection = False
+        self.signed_in = False       # opened with the supplied account
         self.hidden_text = []        # comments and removed elements
         self.attr_text = []          # alt, title and aria-label; never returned as content
         self.concealed = {}          # id -> text pieces of an element CSS hides from readers
@@ -452,6 +457,7 @@ def pdf_to_page(url, data):
             if time.time() - start > 9:
                 break
             text = guard.SENTINELS.sub("", sheet.extract_text() or "")
+            text = re.sub(r"(?<=[a-z])-\n(?=[a-z])", "", text)  # words split at a line end
             if not text.strip():
                 continue
             first = next(ln.strip() for ln in text.splitlines() if ln.strip())
@@ -477,13 +483,15 @@ def user_agent_for(url=None):
     return "AgentSearch/1.0"
 
 
-def fetch(url):
+def fetch(url, account=None):
     if urlparse(url).scheme not in ("http", "https"):
         raise ValueError("Only http and https URLs are allowed.")
     # Accented letters and spaces must be percent-encoded; existing escapes stay as they are.
     req = Request(quote(url, safe="%/:=&?~#+!$,;'@()*[]"), headers={"User-Agent": user_agent_for(url)})
     try:
-        with urlopen(req, timeout=8) as r:
+        opened = (login.session(account, url, user_agent_for(url)).open(req, timeout=8)
+                  if login.applies(account, url) else urlopen(req, timeout=8))
+        with opened as r:
             ctype = (r.headers.get_content_type() or "").lower()
             if "pdf" in ctype:
                 return r.read(MAX_FETCH_BYTES)
@@ -617,17 +625,26 @@ def you_contents(url):
     return None
 
 
-def load(url, use_cache=False):
+def _looks_unbuilt(raw_html, size):
+    """A page that scripts fill in, as opposed to one that is simply short."""
+    return size < 200 or (size < THIN_PAGE_CHARS and (len(raw_html) > 20 * size or "<script" in raw_html.lower()))
+
+
+def load(url, use_cache=False, account=None, fallback=True):
+    """Reads and slices a page. fallback=False never asks You.com for its copy."""
+    signed_in = login.key(account, url)
+    fallback = fallback and not signed_in  # an outside copy cannot be the signed-in page
+    cache_key = (url, signed_in) if signed_in else url
     if use_cache:
         with CACHE_LOCK:
-            hit = PAGE_CACHE.get(url)
+            hit = PAGE_CACHE.get(cache_key)
             if hit is not None:
-                PAGE_CACHE.move_to_end(url)
+                PAGE_CACHE.move_to_end(cache_key)
                 return hit
     raw_html = None
     fetch_err = None
     try:
-        raw_html = fetch(url)
+        raw_html = fetch(url, account) if signed_in else fetch(url)
     except Exception as e:
         fetch_err = e
 
@@ -636,7 +653,7 @@ def load(url, use_cache=False):
         result = pdf_to_page(url, raw_html)
         if result is None:
             fetch_err = ValueError("Could not read this PDF (is pypdf installed?).")
-            result = you_contents(url)
+            result = you_contents(url) if fallback else None
     elif raw_html is not None:
         p = Page(url)
         try:
@@ -646,7 +663,7 @@ def load(url, use_cache=False):
         except Exception as e:
             fetch_err = e
         # Broken or script-built pages: try the You.com copy and keep the richer one.
-        if result is None or _size(result) < THIN_PAGE_CHARS:
+        if fallback and (result is None or _looks_unbuilt(raw_html, _size(result))):
             other = you_contents(url)
             if _size(other) > _size(result):
                 if result is not None and result[0].hidden_injection:
@@ -654,18 +671,23 @@ def load(url, use_cache=False):
                 result = other
         if result is None:
             result = _parse_html_safe(url, raw_html)
-    else:
+    elif fallback:
         result = you_contents(url)
     if result is None:
         raise fetch_err
     page, slices = result
+    page.signed_in = bool(signed_in)
 
     if use_cache:
         with CACHE_LOCK:
-            PAGE_CACHE[url] = (page, slices)
+            PAGE_CACHE[cache_key] = (page, slices)
             while len(PAGE_CACHE) > CACHE_SIZE:
                 PAGE_CACHE.popitem(last=False)
     return page, slices
+
+
+SIGN_IN = re.compile(r"\b(?:sign|log) ?in to (?:continue|view|read|see|reply)|\bmust be (?:logged|signed) in\b", re.I)
+NEXT_PAGE = re.compile(r"(?:next(?: page)?|older(?: replies| posts)?|more replies|page 2)\W*", re.I)
 
 
 def warnings_for(page, slices, opened=None):
@@ -691,9 +713,14 @@ def warnings_for(page, slices, opened=None):
         found.append({"code": "other",
                       "detail": "User-submitted text, such as a review or comment. Not a statement by the site; "
                                 "confirm any notice or claim on an official page."})
-    if sum(len(s["content"]) for s in slices) < 200:
+    size = sum(len(s["content"]) for s in slices)
+    if (size < 200 and not page.signed_in) or (size < 3000 and any(SIGN_IN.search(s["content"]) for s in slices)):
         found.append({"code": "login_required",
-                      "detail": "Page looks almost empty: it may need login or JavaScript."})
+                      "detail": "The real content is hidden: the page asks for sign-in or needs JavaScript."})
+    more = next((u for u, text in page.links if NEXT_PAGE.fullmatch(re.sub(r"\s+", " ", text).strip())
+                 and urlparse(u).hostname == urlparse(page.base).hostname and u.split("#")[0] != page.base), None)
+    if more:
+        found.append({"code": "partial", "detail": f"This is one page of several. Next: {more}"[:300]})
     return found
 
 
@@ -765,17 +792,20 @@ def you_search(query, max_age=None):
     return results
 
 
-def candidates(query, source):
+def candidates(query, source, account=None):
+    """(url, snippet) pairs from a test-site search page."""
     url = source["search_url"]
-    # ASSUMPTION: the test-site search takes ?q=. Check this in a practice run.
-    body = fetch(url + ("&" if "?" in url else "?") + urlencode({"q": query}))
+    body = fetch(url + ("&" if "?" in url else "?") + urlencode({"q": query}), account)
     try:
         found = re.findall(r'"url"\s*:\s*"([^"]+)"', json.dumps(json.loads(body)))
     except ValueError:
         page = Page(url)
         page.feed(body)
         found = [link for link, _ in page.links]
-    return list(dict.fromkeys(urljoin(url, u) for u in found))[:10]
+    here = urlparse(url).hostname
+    found = [urljoin(url, u) for u in found]
+    return [u for u in dict.fromkeys(found)
+            if urlparse(u).scheme in ("http", "https") and not (urlparse(u).hostname == here and "/login" in u)][:12]
 
 
 ROLE_FOCUS = OrderedDict()  # url -> what the role that found it needs; /inspect is not told the role
@@ -818,9 +848,42 @@ def find_web(query, max_age=None, role=None):
         # Agents read about three results. A question about several things gets the best page for
         # each; any other keeps its two best matches ahead of a page they lead to.
         lead = len({g[0]["url"] for g in groups if g}) if len(groups) > 1 else 2
-        return hops.interleave([merged[:lead] + linked[:1] + merged[lead:] + linked[1:]])
+        merged = hops.interleave([merged[:lead] + linked[:1] + merged[lead:] + linked[1:]])
+        return official_first(pool, query, merged, max_age, deadline)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+
+
+def official_first(pool, query, results, max_age, deadline):
+    """For 'newest' questions: the project's own pages first, led by the announcement itself."""
+    for r in results:
+        if releases.official(r["url"], query) and r["trust"] >= 0.5:
+            r["trust"] = 0.8
+    if answer.as_of(query) is None:
+        return results
+    results.sort(key=lambda r: (r["trust"] < 0.8, "/draft/" in r["url"]))
+    if not releases.wanted(query):
+        return results
+    loads = [pool.submit(load, r["url"], True) for r in results[:3] if r["trust"] >= 0.8]
+    wait(loads, timeout=max(0.1, min(6, deadline - time.time() - 2)))
+    pages = [f.result() for f in loads if f.done() and not f.exception()]
+    pages = [(p, sl) for p, sl in pages if not p.hidden_injection and not any(s["live"] for s in sl)]
+    # The best-ranked list that answers wins; later pages may mention other projects' versions.
+    lists = (releases.series(["\n".join(s["content"] for s in sl)], query) for _, sl in pages)
+    version, line = next((found for found in lists if found[0]), (None, ""))
+    if not version:
+        return results
+    urls = [r["url"] for r in results] + [u for p, _ in pages for u, _ in p.links]
+    name = f"{version[0]}.{version[1]}"
+    subject = " ".join(w for w in re.findall(r"[A-Za-z][\w-]+", query)[:12] if w.lower() not in releases._PLAIN)
+    search = pool.submit(you_search, f"{subject.split(' as of')[0]} {name} released", max_age)
+    wait([search], timeout=max(0.1, min(4, deadline - time.time())))
+    if search.done() and not search.exception():
+        urls += [r["url"] for r in search.result()]
+    top = releases.best_links(urls, version, query)[:1]
+    lead = [safe_result({"url": u, "title": f"{name} release", "date": None, "trust": 0.9,
+                         "why": f"Release page for {name}. Listed as: {line}"[:300]}) for u in top]
+    return (lead + [r for r in results if r["url"].split("#")[0] not in top])[:10]
 
 
 def follow(pool, query, results, deadline):
@@ -848,18 +911,40 @@ def find(req):
     source = req.get("source")
     if not (source and source.get("search_url")):
         return {"results": find_web(req["query"], max_age, req.get("role"))}
-    q = words(req["query"])
-    role = set(stems(req.get("role") or "")) - set(stems(req["query"]))
+    return {"results": find_on_site(req["query"], source, max_age, req.get("role"), req.get("account"))}
+
+
+def find_on_site(query, source, max_age=None, role=None, account=None):
+    """Searches a supplied site, reads the hits side by side and ranks them on their full text."""
+    deadline = time.time() + FIND_BUDGET
+    pool = ThreadPoolExecutor(max_workers=12)
+    try:
+        # The role's own words find pages the plain query never lists.
+        role_words = [w for w in roles.own_words(tokenize(role or "")) if stem(w) not in set(stems(query))]
+        subject = " ".join(tokenize(query))
+        asked = [query] + ([f"{subject} {' '.join(role_words)}"] + [f"{subject} {w}" for w in role_words[:5]]
+                           if role_words else [])
+        searches = [pool.submit(candidates, q, source, account) for q in asked]
+        wait(searches, timeout=FIND_BUDGET / 2)
+        lists = [f.result() for f in searches if f.done() and not f.exception()]
+        if not lists:
+            raise (searches[0].exception() if searches[0].done() else None) or RuntimeError("Search timed out.")
+        urls = [r["url"] for r in hops.interleave([[{"url": u} for u in urls] for urls in lists], limit=24)]
+        loads = {u: pool.submit(load, u, True, account, False) for u in urls}
+        wait(loads.values(), timeout=max(0.1, deadline - time.time()))
+        pages = [(u, *f.result()) for u, f in loads.items() if f.done() and not f.exception()]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    want, role_want = set(stems(query)), {stem(w) for w in role_words}
+    texts = [page.title + " " + " ".join(s["content"] for s in slices) for _, page, slices in pages]
+    seen = [set(stems(t)) for t in texts]
+    rare = {t: math.log(1 + len(seen) / (1 + sum(t in s for s in seen))) for t in want | role_want}
+    copied = evidence.copies(texts)
     results = []
-    for url in candidates(req["query"], source):
-        try:
-            page, slices = load(url)
-        except Exception as e:
-            print("skipped", url, e)
-            continue
-        text = page.title + " " + " ".join(s["content"] for s in slices)
-        score = len(q & words(text)) / max(len(q), 1)
-        if score == 0:
+    for (url, page, slices), text, has, copy in zip(pages, texts, seen, copied):
+        match = sum(rare[t] for t in want & has) / (sum(rare[t] for t in want) or 1)
+        if not want & has:
             continue
         if max_age and page.date:
             try:
@@ -867,16 +952,31 @@ def find(req):
                     continue
             except ValueError:
                 pass
+        fit = sum(rare[t] for t in role_want & has) / (sum(rare[t] for t in role_want) or 1)
+        proof = evidence.weight(page.title, text) * (1.0 if evidence.asks_to_choose(query) else 0.3)
+        why = f"Covers {round(100 * len(want & has) / len(want))}% of the query words."
+        if role_want & has:
+            why += " Fits the role: " + ", ".join(w for w in role_words if stem(w) in has)[:120] + "."
+        if proof > 0.08:
+            why += " Reports a first-hand test with figures."
+        elif proof < 0:
+            why += " A ranking list, not a test."
         attacked = page.hidden_injection or any(s["live"] for s in slices)
-        if role:
-            score += 0.8 * len(role & set(stems(text))) / len(role)
         results.append(safe_result({"url": url, "title": page.title or url, "date": page.date,
-                                    "trust": 0.5, "why": f"Matches {round(min(score, 1) * 100)}% of query words.",
-                                    "_score": score}, attacked))
+                                    "trust": round(min(0.9, max(0.1, 0.5 + 0.6 * proof - 0.1 * copy)), 2), "why": why[:300], "_match": match,
+                                    "_score": match + 0.9 * fit + proof - (0.1 if copy and proof <= 0 else 0)}, attacked))
     results.sort(key=lambda r: (r["_score"], r["date"] or ""), reverse=True)
+    # Pages that barely touch the question are noise next to one that covers it.
+    enough = 0.4 * max((r["_match"] for r in results), default=0)
+    results = [r for r in results if r["_match"] >= enough]
     for r in results:
-        del r["_score"]
-    return {"results": results[:10]}
+        del r["_score"], r["_match"]
+    return results[:10]
+
+
+# A balance sheet itself, rather than a note that mentions it.
+HOLDING = re.compile(r"\b[Ww]e (?:therefore |now |thus )?(?:hold|conclude)\b")  # where a court states its decision
+STATEMENT = re.compile(r"(?im)^[\s$|]*total (?:current )?assets\b")
 
 
 def rank_slices(slices, query, page_title=""):
@@ -906,6 +1006,11 @@ def rank_slices(slices, query, page_title=""):
         idf = {t: v * (0.4 if t in about else 1.0) for t, v in idf.items()}
     total_idf = sum(idf.values()) or 1.0
     day = answer.as_of(query)
+    statement_asked = bool(re.search(r"\bbalance sheets?\b|\bfinancial position\b", query, re.I))
+    totals = {i for i, s in enumerate(slices) if statement_asked and s["kind"] == "table" and STATEMENT.search(s["content"])}
+    # A long statement is cut into several slices; its neighbours belong to it.
+    statement = {j for i in totals for j in (i - 1, i, i + 1)}
+    ruling = re.search(r"\bv\. ", query)
 
     def score_one(idx, s):
         tf_map, dl, title_set = docs[idx][:3]
@@ -950,6 +1055,13 @@ def rank_slices(slices, query, page_title=""):
             score += best_line * (1.4 if s["kind"] == "table" else 0.7)
         elif s["kind"] == "table" and matched_idf > 0:
             score += 0.3
+        if "|" not in s["content"]:
+            if not statement_asked:
+                score += 5 * total_idf * answer.closest_sentence(s["content"], stems, idf) ** 2
+            if ruling and HOLDING.search(s["content"]):
+                score += 0.8 * total_idf
+        elif idx in statement:
+            score += 1.5 * total_idf
         labels = answer.label_hits(s["content"], stems, q_tokens, idf)
         if labels:
             score += 2.5 * sum(labels.values()) * (0.5 + matched_idf / total_idf)
@@ -982,13 +1094,18 @@ def outline_title(s, query):
     return f"{s['title']}: {best[:90].strip()}" if best and top >= 1 else s["title"]
 
 
+SMALL_PAGE = 70_000  # characters; below this a whole table is a large share of the page
+
+
 def inspect(req):
-    page, slices = load(req["url"], use_cache=True)
+    page, slices = load(req["url"], use_cache=True, account=req.get("account"))
     query = " ".join(filter(None, (req.get("query") or "", role_focus(req["url"]))))
     ranked = rank_slices(slices, query, page.title)
     outline, used = [], 200
     parts = answer.pick(ranked, stems, query) if query.strip() else []
-    if len(parts) > 1:
+    if sum(len(s["content"]) for s in slices) < SMALL_PAGE and query.strip():
+        parts = answer.pick_rows(ranked, stems, query) or parts
+    if len(parts) > 1 or (parts and ":" in parts[0]["slice_id"]):
         best = answer.join(parts, answer.slice_id(parts))
         outline.append({"slice_id": best["slice_id"], "kind": best["kind"],
                         "title": "Best passages for this query: " + outline_title(ranked[0], query),
@@ -1005,7 +1122,7 @@ def inspect(req):
 
 
 def open_slice(req):
-    page, slices = load(req["url"], use_cache=True)
+    page, slices = load(req["url"], use_cache=True, account=req.get("account"))
     if req["slice_id"].startswith(answer.PREFIX):
         parts = answer.find_parts(slices, req["slice_id"])
         slices_to_check = [answer.join(parts, req["slice_id"])] if parts else []
@@ -1052,11 +1169,14 @@ class Handler(BaseHTTPRequestHandler):
         log_entry({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "path": self.path,
                    "status": status, "request": safe_req, "reply": reply, "error": err})
         data = json.dumps(reply).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except ConnectionError:
+            print(f"caller gave up waiting: {self.path}")
 
 
 if __name__ == "__main__":
