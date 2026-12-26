@@ -41,11 +41,19 @@ def as_of(query):
 _SPLIT = re.compile(r"(?<=[.!?;])[\"'”’)]*\s+(?=[A-Z\"'“‘(\[])")
 
 
+def _near(stem):
+    """Lets close word forms meet: orthodox and orthodoxy, political and politics."""
+    return stem[:6]
+
+
 def closest_sentence(content, stems, idf):
     """The share of the query's weight found in its best single sentence; lines wrapped by a PDF are rejoined."""
-    total = sum(idf.values()) or 1.0
+    weight = {}
+    for t, v in idf.items():
+        weight[_near(t)] = max(v, weight.get(_near(t), 0))
+    total = sum(weight.values()) or 1.0
     text = re.sub(r"\s+", " ", content)
-    return max((sum(idf[t] for t in idf.keys() & set(stems(p))) / total for p in _SPLIT.split(text) if 30 < len(p) < 900),
+    return max((sum(weight[t] for t in weight.keys() & {_near(x) for x in stems(p)}) / total for p in _SPLIT.split(text) if 30 < len(p) < 900),
                default=0.0)
 
 
@@ -117,7 +125,13 @@ def _header(content):
     if any("|" in ln for ln in lines):
         return {next(i for i, ln in enumerate(lines) if "|" in ln)}
     first = next((i for i, ln in enumerate(lines) if re.fullmatch(r"\s*[\d-]+\s*", ln)), 0)
-    return set(range(min(first, 30)))
+    keep, seen = set(), set()
+    for i, ln in enumerate(lines[:min(first, 30)]):  # sort buttons repeat the column names
+        name = ln.strip().lower()
+        if len(name) > 1 and name not in seen and not name.startswith(("sort ", "order ")):
+            seen.add(name)
+            keep.add(i)
+    return keep
 
 
 def pick_rows(ranked, stems, query):
@@ -129,11 +143,16 @@ def pick_rows(ranked, stems, query):
     for s in sorted(ranked, key=lambda s: int(s["slice_id"][1:])):
         if s["title"] in groups:
             groups[s["title"]].append(s)
-    best, most = [], 0
+    best, most = [], (0, 0)
+    want = set(stems(query))
     for group in groups.values():
         hits = [(s, rows_for(s["content"], stems, joined)) for s in group]
         labels = {label for _, h in hits for label in h}
-        if len(labels) <= most or sum(len(s["content"].splitlines()) for s in group) < 9:
+        # A fact box has two columns; only a real table or list is worth cutting down.
+        widest = max((ln.count("|") for s in group for ln in s["content"].splitlines()), default=0)
+        # Between tables naming the same things, the one whose heading is what was asked for.
+        rank = (len(labels), len(want & set(stems(group[0]["title"]))))
+        if not labels or widest == 1 or rank <= most or sum(len(s["content"].splitlines()) for s in group) < 9:
             continue
         kept = [(s, set().union(*h.values()) if h else set()) for s, h in hits]
         start = next(i for i, (_, rows) in enumerate(kept) if rows)
@@ -147,7 +166,7 @@ def pick_rows(ranked, stems, query):
                 parts.append(dict(s, content="\n".join(lines[i] for i in sorted(rows)),
                                   slice_id=s["slice_id"] + ":" + _spans(rows)))
         if len(slice_id(parts)) <= 200:
-            best, most = parts, len(labels)
+            best, most = parts, rank
     return best
 
 

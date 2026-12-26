@@ -14,7 +14,7 @@ LIST = "<p>Looking for the best barley mill for your farm? Our list has a mill f
 PAGES = {
     "/a": "<title>Top 10 barley mills for 2031</title>" + LIST,
     "/b": "<title>The 10 best barley mills, ranked</title>" + LIST,
-    "/c": "<title>Barley mill notes</title><p>I ran five barley mill designs for a month. I counted 300 jobs, 4 hours, 12 %, 9 days, 20 kg, 31 ms on one farm.</p>",
+    "/c": "<title>Barley mill notes</title><p>I ran five barley mill designs for a month. I counted 300 jobs, 4 hours, 12 %, 9 days, 20 kg, 31 ms on one farm.</p><a href='/raw.csv'>Raw results (CSV)</a>",
     "/stage": "<title>Tents</title><p>A barley mill at a festival needs a permit and a queue plan.</p>",
     "/school": "<title>Class</title><p>A barley mill for a cooking class needs small tools.</p>",
 }
@@ -46,7 +46,7 @@ class Site(BaseHTTPRequestHandler):
             return self.reply('<a href="/login">Sign in</a>' + "".join(f'<a href="{h}">x</a>' for h in hits))
         if u.path == "/thread":
             if "sid=ok" in (self.headers.get("Cookie") or ""):
-                return self.reply('<h1>Mill stops</h1><p>Reply 9: cleaning the filter fixed it.</p><a href="/thread?page=2">Next</a>')
+                return self.reply('<p>Signed in as mo</p><h1>Mill stops</h1><p>Reply 9: cleaning the filter fixed it.</p><a href="/thread?page=2">Next</a>')
             return self.reply("<h1>Mill stops</h1><p>Sign in to continue.</p><p>0 replies shown.</p>" + "<p>Forum rules apply to all.</p>" * 20)
         time.sleep(0.3)
         self.reply(PAGES.get(u.path, "none"))
@@ -85,12 +85,15 @@ class Local(unittest.TestCase):
         url = self.base + "/thread"
         locked = server.inspect({"url": url, "query": "fix"})
         self.assertIn("login_required", self.codes(locked))
+        wall = " ".join(server.open_slice({"url": url, "slice_id": x["slice_id"]})["content"] for x in locked["outline"])
+        self.assertNotIn("0 replies", wall)
         o = server.inspect({"url": url, "query": "fix", "account": self.account})
         s = server.open_slice({"url": url, "slice_id": o["outline"][0]["slice_id"], "account": self.account})
         self.assertIn("cleaning the filter fixed it", s["content"])
         self.assertNotIn("login_required", self.codes(o))
         self.assertIn("partial", self.codes(o))
         self.assertNotIn("s3cret", json.dumps([o, s]))
+        self.assertNotIn("Signed in as", s["content"])
         # The signed-in copy must not leak to a caller without the account.
         self.assertIn("login_required", self.codes(server.inspect({"url": url, "query": "fix"})))
 
@@ -106,8 +109,9 @@ class Local(unittest.TestCase):
         start = time.time()
         r = server.find({"query": "which barley mill for one farm", "source": {"search_url": self.base + "/search"}})["results"]
         self.assertLess(time.time() - start, 1.2)
-        self.assertTrue(r[0]["url"].endswith("/c"))
-        self.assertGreater(r[0]["trust"], r[1]["trust"])
+        self.assertTrue(r[0]["url"].endswith("/raw.csv"))  # the measurements themselves
+        self.assertTrue(r[1]["url"].endswith("/c"))
+        self.assertGreater(r[0]["trust"], r[2]["trust"])
         self.assertTrue(all(set(x) == {"url", "title", "date", "trust", "why"} for x in r))
 
     def test_roles_get_different_first_results(self):

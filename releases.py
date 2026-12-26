@@ -17,6 +17,16 @@ def official(url, query):
         return False
     names = {w.lower() for w in re.findall(r"[A-Za-z][\w-]+", query)} - _PLAIN
     site = host[-2]
+    # "National Park Service" is nps, and "Golden Gate" is goldengate.
+    for run in re.findall(r"[A-Z][a-z]+(?: [A-Z][a-z]+)+", query):
+        words = run.lower().split()
+        names |= {a + b for a, b in zip(words, words[1:])}
+        if len(words) >= 3 and "".join(w[0] for w in words[-3:]) in host[-2:-1]:
+            return True
+    if any(n in host[:-1] for n in names if len(n) >= 4):
+        return True
+    if any(len(n) >= 5 and n in site and len(site) - len(n) <= 9 for n in names):
+        return True
     return any(site == n or (len(n) >= 3 and site.startswith(n) and len(site) - len(n) <= 9) for n in names)
 
 
@@ -53,7 +63,10 @@ def announces(url, version):
     last = [p for p in urlparse(url).path.split("/") if p][-1:]
     if last and re.search(r"\.(?:t?gz|xz|bz2|zip|exe|msi|pkg|deb|rpm|asc|txt)$", last[0], re.I):
         return False  # a download, not a page
-    return bool(last) and bool(re.search(rf"(?<!\d)(?<!\d[._-]){version[0]}[._-]{version[1]}(?:[._-]0)?(?![._-]?\d)", last[0]))
+    if last and re.search(r"(?:rc|preview|beta|alpha)[._-]?\d*\b", last[0], re.I):
+        return False
+    return bool(last) and bool(re.search(rf"(?<!\d)(?<!\d[._-]){version[0]}[._-]{version[1]}(?:[._-]0)?(?![._-]?\d)", last[0])
+                               or re.search(rf"(?<!\d)(?<!\d[._-]){version[0]}{version[1]}(?=-released)", last[0]))
 
 
 def best_links(urls, version, query):

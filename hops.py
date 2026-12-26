@@ -6,7 +6,7 @@ _ENTITY = re.compile(rf"\b{_NAME}(?:(?: (?:of|the|de|du|la|van|von|for|and the))
 _ASKING = {"who", "what", "which", "when", "where", "how", "why", "give", "find", "name", "identify", "start",
            "follow", "resolve", "use", "in", "on", "the", "a", "an", "is", "was", "did", "does", "for", "from",
            "as", "per", "and", "or", "if", "do", "then", "answer", "report", "read", "cite", "compare", "list"}
-_BRIDGE = re.compile(r"\b(?:named (?:for|after)|namesake|eponym\w*|architect|designe[dr]\w*|engineer|founde[dr]\w*|"
+_BRIDGE = re.compile(r"\b(?:named (?:for|after)|(?:gave|gives|lent) (?:his|her|its|their) name|namesake|explorer|eponym\w*|architect|designe[dr]\w*|engineer|founde[dr]\w*|"
                      r"co-\w+|laureates?|author|inventor|invented|discover\w+|daughter|son|mother|father|wife|"
                      r"husband|successor|predecessor|director|composer|painter|sculptor|creator|built by)\b", re.I)
 

@@ -1,0 +1,126 @@
+"""Orders web results by what the pages turn out to hold. Agents read about three, so the right page must be there."""
+import re
+from urllib.parse import urlparse
+
+_CITATION = re.compile(r"\b(\d{1,4}) (?:U\.? ?S\.?|F\.(?: ?[234]d| ?4th)?|S\. ?Ct\.|[A-Z][\w.]* ?[23]d) (\d{1,4})\b")
+_ROWS = re.compile(r"\b(?:tables?|standings|census|rankings?|medals?|registry|row)\b", re.I)
+_BIRTH = re.compile(r"\b(?:birth|born)\b", re.I)
+_BORN = re.compile(r"\bborn\b[^\n]{0,90}?\b1\d{3}\b|\(\s*(?:[A-Z][a-z]+ \d+, |\d+ [A-Z][a-z]+ )?1\d{3}\s*[–-]", re.I)
+
+
+def unique(results):
+    """Drops a second address of the same document on the same site."""
+    out, seen = [], set()
+    listed = {r["url"].rstrip("/") for r in results}
+    for r in results:
+        p = urlparse(r["url"])
+        raw = re.fullmatch(r"(.*/([^/]+))/\2\.xml", r["url"])
+        if raw and {raw[1], raw[0][:-4] + ".xhtml"} & listed:
+            continue  # the same list without its columns; the readable form is here too
+        host = (p.hostname or "").removeprefix("www.")
+        parts = [x for x in p.path.split("/") if x]
+        keys = {(host, p.path.rstrip("/"), r["title"].strip().lower())}
+        keys.add((host, p.path.rstrip("/"), "") if not p.query else (host, r["url"], ""))
+        if parts and re.search(r"\.pdf$", parts[-1], re.I):
+            keys.add((host, parts[-1].lower()))
+        if not keys & seen:
+            out.append(r)
+        seen |= keys
+    return out
+
+
+def asks_for_rows(query):
+    """Company filings are left out: they are too long to read while searching."""
+    return bool(_ROWS.search(query)) and not re.search(r"\bbalance sheets?\b|\b10-K\b", query, re.I)
+
+
+def quick_to_read(url):
+    return not re.search(r"\.pdf$|/pdf/|/dl$", urlparse(url).path, re.I)
+
+
+def names_a_table(query):
+    """True when the question says which table it means, so other pages can be told apart."""
+    return bool(re.search(r"\b(?:census|standings|medals?|rankings?)\b", query, re.I))
+
+
+def table_rank(result, query):
+    """For a standings or census question: official figures first, then pages that are the table asked for."""
+    host = "." + (urlparse(result["url"]).hostname or "")
+    if re.search(r"\bcensus\b", query, re.I):
+        return 0 if re.search(r"\.(?:gov|gc|gob|gouv)(?:\.|$)", host) else 1
+    asked = {w.lower() for w in re.findall(r"\b(?:standings|medals?|rankings?)\b", query, re.I)}
+    named = (result["title"] + " " + urlparse(result["url"]).path).lower()
+    return 0 if not asked or any(w in named for w in asked) else 1
+
+
+def asks_birth(query):
+    return bool(_BIRTH.search(query))
+
+
+def he_or_she(query):
+    """'m' or 'f' when the question says which of several people it means."""
+    if re.search(r"\b(?:male|man|husband|son|father|brother)\b", query, re.I):
+        return "m"
+    return "f" if re.search(r"\b(?:female|woman|wife|daughter|mother|sister)\b", query, re.I) else ""
+
+
+def pronoun(text):
+    he, she = len(re.findall(r"\b(?:he|his|him)\b", text, re.I)), len(re.findall(r"\b(?:she|her|hers)\b", text, re.I))
+    return "" if he + she < 2 else "m" if he > she else "f"
+
+
+def prize_year(url):
+    m = re.search(r"/((?:18|19|20)\d\d)/", urlparse(url).path)
+    return int(m[1]) if m else 9999
+
+
+def states_birth(text):
+    return bool(_BORN.search(text))
+
+
+def is_ruling(url, query):
+    """True for the opinion itself: the address carries the citation, or it is a court's own opinion file."""
+    p = urlparse(url)
+    if (p.hostname or "").endswith(".uscourts.gov") and re.search(r"op(?:i)?n|\.pdf$", p.path, re.I):
+        return True
+    cited = _CITATION.search(query)
+    return bool(cited) and bool(re.search(rf"(?<!\d){cited[1]}(?:[^/]{{0,12}}?|/)0*{cited[2]}(?!\d)", p.path))
+
+
+def cites_case(query):
+    return bool(re.search(r"\bv\. ", query) and _CITATION.search(query))
+
+
+def _person(url):
+    """('ada', 'quill') from an address ending in a person's name."""
+    last = [x for x in urlparse(url).path.split("/") if x][-1:]
+    words = re.findall(r"[^\W\d_]+", re.sub(r"\(.*?\)|%28.*?%29|\.\w{2,4}$", "", last[0])) if last else []
+    return (words[0].lower(), words[-1].lower()) if 2 <= len(words) <= 4 and all(w[0].isupper() for w in words) else None
+
+
+def one_per_relative(results):
+    """When a family's pages crowd the results, shows each member once before showing anyone again."""
+    people = [_person(r["url"]) for r in results]
+    for family in {p[1] for p in people if p}:
+        if len({p for p in people if p and p[1] == family}) >= 3:
+            seen, first, again = set(), [], []
+            for r, p in zip(results, people):
+                (again if p in seen else first).append(r)
+                if p:
+                    seen.add(p)
+            return first + again
+    return results
+
+
+def siblings(url, links):
+    """Pages with the same address apart from one part, such as the other winners of one prize."""
+    here, out = urlparse(url), []
+    parts = here.path.strip("/").split("/")
+    for u, _ in links:
+        p = urlparse(u)
+        other = p.path.strip("/").split("/")
+        if p.hostname == here.hostname and len(other) == len(parts) >= 3 and not p.query:
+            differ = [i for i, (a, b) in enumerate(zip(parts, other)) if a != b]
+            if len(differ) == 1 and 0 < differ[0] < len(parts) - 1 and not parts[differ[0]].isdigit() and u not in out:
+                out.append(u.split("#")[0])
+    return out

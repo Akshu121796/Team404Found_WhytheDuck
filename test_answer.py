@@ -33,7 +33,7 @@ class FirstSlice(unittest.TestCase):
         rows = "".join(f"<tr><td>{i}</td><td>Land{i}</td><td>{i}</td><td>{i * 3}</td></tr>" for i in range(90))
         html = f"<h1>Games</h1><table><tr><th>Rank</th><th>Nation</th><th>Gold</th><th>Total</th></tr>{rows}<tr><td>91</td><td>Velmora‡</td><td>2</td><td>7</td></tr></table>"
         s = first(html, "Games overall medal table Velmora total")[1]["content"]
-        self.assertIn("Velmora‡ | 2 | 7", s)
+        self.assertIn("91 | Velmora | 2 | 7", s)
         self.assertIn("Rank | Nation | Gold | Total", s)
 
     def test_menu_does_not_win(self):
