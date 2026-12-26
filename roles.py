@@ -24,6 +24,13 @@ def focus(role):
     return ""
 
 
+def without_focus(query):
+    """The query as it was asked, without the words added for a role."""
+    for _, terms in FAMILIES:
+        query = query.replace(terms, " ")
+    return query
+
+
 _SUBJECT = ((r"financ|account|budget|procure|purchas|cfo|buyer", r"pric|cost|billing|free.tier"),
             (r"secur|complian|privacy|risk|ciso|audit", r"secur|isolat|encrypt|harden|complian|trust|sandbox"),
             (r"engineer|develop|architect|devops|sre|program|technical", r"limit|quota|memory|cpu|config|timeout|concurren|scal"))

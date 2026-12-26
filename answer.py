@@ -238,6 +238,9 @@ def pick(ranked, stems, query, budget=BUDGET):
                 add(s)
     for s in ranked[:3]:
         add(s)
+    if budget > BUDGET:  # a role needs several separate facts: strictly by rank, until its allowance is used
+        for s in ranked[3:16]:
+            add(s)
     for s in ranked[3:12]:
         if (want & set(stems(s["content"]))) - covered:
             add(s)

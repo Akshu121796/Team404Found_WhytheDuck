@@ -121,6 +121,25 @@ def names_parties(url, query):
     return bool(sides) and bool(re.search(rf"{re.escape(sides[1].lower())}[\w-]*?-v-[\w-]*?{re.escape(sides[2].lower())}", path))
 
 
+def both_sides(text, query):
+    """True when a text names both parties of the case asked about."""
+    sides = re.match(r"\W*([A-Z][\w'-]+)[^,(]*? v\. ([A-Z][\w'-]+)", query)
+    return bool(sides) and all(re.search(rf"\b{re.escape(s)}\b", text, re.I) for s in sides.groups())
+
+
+def official_file(url):
+    """The government publisher lists a court ruling on a details page without its text; this is the ruling's own file."""
+    p = urlparse(url)
+    m = re.fullmatch(r"/app/details/(USCOURTS-[\w-]+)/?", p.path)
+    return f"{p.scheme}://{p.netloc}/content/pkg/{m[1]}/pdf/{m[1]}-0.pdf" if m and (p.hostname or "").endswith(".gov") else ""
+
+
+def appeal_court(query):
+    """('Federal Circuit', '2005') for a query citing '(Fed. Cir. 2005)', or None."""
+    m = re.search(r"\((Fed\.|D\.C\.|\d{1,2}(?:st|nd|rd|th|d)) Cir\. (\d{4})\)", query)
+    return ({"Fed.": "Federal"}.get(m[1], m[1]) + " Circuit", m[2]) if m else None
+
+
 def cites_case(query):
     return bool(re.search(r"\bv\. ", query) and _CITATION.search(query))
 
