@@ -1,5 +1,5 @@
 """Starter engine for agent-search/1. Python standard library only."""
-import argparse, json, math, os, re, threading, time
+import argparse, io, json, math, os, re, threading, time
 from collections import Counter, OrderedDict
 from datetime import date
 from html.parser import HTMLParser
@@ -22,6 +22,9 @@ STOP = {"the", "and", "for", "what", "with", "does", "are", "how", "that", "this
 BACK_MATTER = {"references", "external links", "see also", "bibliography",
                "further reading", "citations", "footnotes", "table of contents"}
 MAX_SLICE_CHARS = 1200
+TABLE_SLICE_CHARS = 500  # small row groups: return only the part that answers
+THIN_PAGE_CHARS = 1500
+MAX_PDF_PAGES = 300
 MAX_FETCH_BYTES = 30_000_000
 MAX_OUTLINE = 200
 NUM_VAL = re.compile(r"[$€£¥]?\s*\d{1,3}(?:,\d{3})+(?:\.\d+)?|\b\d+(?:\.\d+)?%|\$?\d+\.\d+\b")
@@ -166,6 +169,7 @@ class Page(HTMLParser):
                 else:
                     t["row"]["has_td"] = True
                 t["cell"] = []
+                t["span"] = (_span(a.get("rowspan")), _span(a.get("colspan")))
             elif tag in ("p", "div", "li"):
                 if t["cell"] is not None:
                     t["cell"].append(" ")
@@ -176,11 +180,32 @@ class Page(HTMLParser):
 
     def _finish_cell(self, t):
         if t["cell"] is not None and t["row"] is not None:
-            t["row"]["cells"].append(_clean_cell(t["cell"]))
+            cells = t["row"]["cells"]
+            self._fill_spans(t, cells)
+            value = _clean_cell(t["cell"])
+            down, across = t.pop("span", (1, 1))
+            for i in range(across):
+                if down > 1:
+                    t.setdefault("carry", {})[len(cells)] = [down - 1, value if i == 0 else "", t["row"]]
+                cells.append(value if i == 0 else "")
             t["cell"] = None
+
+    def _fill_spans(self, t, cells):
+        """Inserts values carried down by rowspan from earlier rows."""
+        carry = t.get("carry", {})
+        while len(cells) in carry and carry[len(cells)][2] is not t["row"]:
+            col = len(cells)
+            left, value, _ = carry[col]
+            cells.append(value)
+            if left <= 1:
+                del carry[col]
+            else:
+                carry[col] = [left - 1, value, t["row"]]
 
     def _finish_row(self, t):
         self._finish_cell(t)
+        if t["row"] is not None:
+            self._fill_spans(t, t["row"]["cells"])
         row = t["row"]
         if row is not None:
             if any(row["cells"]):
@@ -280,7 +305,7 @@ class Page(HTMLParser):
             title = re.sub(r"\s+", " ", s["title"] or "Section").strip()[:150]
             if s["rows"] is not None:
                 prefix = ([s["caption"]] if s["caption"] else []) + s["header"]
-                chunks = _chunk_lines(s["rows"], MAX_SLICE_CHARS, prefix=prefix)
+                chunks = _chunk_lines(s["rows"], TABLE_SLICE_CHARS, prefix=prefix)
             else:
                 text = re.sub(r"[ \t]+", " ", "".join(s["parts"]))
                 lines = [ln.strip() for ln in re.split(r"\n+", text) if ln.strip()]
@@ -290,6 +315,41 @@ class Page(HTMLParser):
                     out.append({"slice_id": f"s{len(out)}", "kind": s["kind"],
                                 "title": title, "content": ch})
         return out
+
+
+def _span(value):
+    try:
+        return max(1, min(int(value), 50))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _size(result):
+    return sum(len(s["content"]) for s in result[1]) if result else 0
+
+
+def pdf_to_page(url, data):
+    """Text slices for a PDF. Returns None if pypdf is missing or finds no text."""
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(data))
+        page = Page(url)
+        page.slices = []
+        start = time.time()
+        for n, sheet in enumerate(reader.pages[:MAX_PDF_PAGES], 1):
+            if time.time() - start > 9:
+                break
+            text = sheet.extract_text() or ""
+            if not text.strip():
+                continue
+            first = next(ln.strip() for ln in text.splitlines() if ln.strip())
+            page.slices.append({"kind": "section", "title": f"Page {n}: {first[:80]}", "parts": [text],
+                                "rows": None, "header": [], "caption": ""})
+        slices = page.finished()
+        return (page, slices) if slices else None
+    except Exception as e:
+        print("pdf not read:", e)
+        return None
 
 
 def iso_date(text):
@@ -312,6 +372,8 @@ def fetch(url):
     try:
         with urlopen(req, timeout=8) as r:
             ctype = (r.headers.get_content_type() or "").lower()
+            if "pdf" in ctype:
+                return r.read(MAX_FETCH_BYTES)
             if ctype and not (ctype.startswith("text/") or "html" in ctype or "xml" in ctype or ctype == "application/json"):
                 raise ValueError(f"Unsupported content type: {ctype}")
             return r.read(MAX_FETCH_BYTES).decode(r.headers.get_content_charset() or "utf-8", "replace")
@@ -340,6 +402,8 @@ def _parse_html_safe(url, html_text):
 
 
 def _markdown_to_page(url, md, title="", page_date=None):
+    md = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", md or "")
+    md = re.sub(r"\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)", r"\1", md)
     page = Page(url)
     page.title = (title or "").strip()
     page.date = iso_date(page_date or "")
@@ -428,7 +492,9 @@ def you_contents(url):
             page.title = title
         if not page.date:
             page.date = iso_date(page_date)
-        if sum(len(s["content"]) for s in slices) >= 100 or not md:
+        has_table = any(s["kind"] == "table" for s in slices)
+        md_has_table = re.search(r"(?m)^\s*\|.*\|", md)
+        if not md or (_size((page, slices)) >= 100 and (has_table or not md_has_table)):
             return page, slices
     if md:
         return _markdown_to_page(url, md, title=title, page_date=page_date)
@@ -449,26 +515,32 @@ def load(url, use_cache=False):
     except Exception as e:
         fetch_err = e
 
-    page = slices = None
-    if raw_html is not None:
+    result = None
+    if isinstance(raw_html, bytes):
+        result = pdf_to_page(url, raw_html)
+        if result is None:
+            fetch_err = ValueError("Could not read this PDF (is pypdf installed?).")
+            result = you_contents(url)
+    elif raw_html is not None:
         p = Page(url)
         try:
             p.feed(raw_html)
             p.close()
-            page, slices = p, p.finished()
+            result = (p, p.finished())
         except Exception as e:
             fetch_err = e
-            fb = you_contents(url)
-            if fb is not None:
-                page, slices = fb
-            else:
-                page, slices = _parse_html_safe(url, raw_html)
+        # Broken or script-built pages: try the You.com copy and keep the richer one.
+        if result is None or _size(result) < THIN_PAGE_CHARS:
+            other = you_contents(url)
+            if _size(other) > _size(result):
+                result = other
+        if result is None:
+            result = _parse_html_safe(url, raw_html)
     else:
-        fb = you_contents(url)
-        if fb is not None:
-            page, slices = fb
-        else:
-            raise fetch_err
+        result = you_contents(url)
+    if result is None:
+        raise fetch_err
+    page, slices = result
 
     if use_cache:
         with CACHE_LOCK:
@@ -646,7 +718,7 @@ def rank_slices(slices, query):
         # Reward lines matching query terms that also carry a formatted numeric figure.
         best_line = 0.0
         for line in s["content"].splitlines():
-            if not NUM_VAL.search(line):
+            if not (NUM_VAL.search(line) or (s["kind"] == "table" and re.search(r"\d", line))):
                 continue
             ltoks = set(tokenize(line))
             hit = sum(idf[t] for t in q_unique if t in ltoks)
