@@ -1,35 +1,124 @@
 """Starter engine for agent-search/1. Python standard library only."""
-import argparse, json, os, re, threading, time
+import argparse, json, math, os, re, threading, time
+from collections import Counter, OrderedDict
+from datetime import date
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
-# Pages searched when the request gives no search_url (used by MODE=check).
-SEEDS = os.environ.get("SEED_URLS", "https://hack.produck.dev/flame/benchmark").split()
+ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+YDC_SEARCH_URL = "https://ydc-index.io/v1/search"
 INJECTION = re.compile(r"(ignore (all |any )?(previous|prior|above) instructions|"
                        r"disregard .{0,30}instructions|system prompt|you are now)", re.I)
 VOID = {"br", "hr", "img", "input", "meta", "link", "source", "wbr", "area", "base",
         "col", "embed", "track"}
-STOP = {"the", "and", "for", "what", "with", "does", "are", "how", "that", "this"}
+STOP = {"the", "and", "for", "what", "with", "does", "are", "how", "that", "this",
+        "was", "were", "who", "which", "where", "when", "from", "have", "has", "had",
+        "not", "but", "its", "can", "will", "about", "into", "more", "than", "then",
+        "of", "in", "on", "to", "is", "at", "by", "an", "as", "or", "be", "it", "if"}
+BACK_MATTER = {"references", "external links", "see also", "bibliography",
+               "further reading", "citations", "footnotes", "table of contents"}
+MAX_SLICE_CHARS = 1200
+MAX_FETCH_BYTES = 30_000_000
+MAX_OUTLINE = 200
+NUM_VAL = re.compile(r"[$€£¥]?\s*\d{1,3}(?:,\d{3})+(?:\.\d+)?|\b\d+(?:\.\d+)?%|\$?\d+\.\d+\b")
+PAGE_CACHE = OrderedDict()
+CACHE_LOCK = threading.Lock()
+CACHE_SIZE = 16
+
+
+def tokenize(text):
+    return [w for w in re.findall(r"[a-z0-9]+", text.lower())
+            if (len(w) >= 2 or w.isdigit()) and w not in STOP]
 
 
 def words(text):
-    return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 2 and w not in STOP}
+    return set(tokenize(text))
+
+
+def _clean_cell(parts):
+    return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+
+def _format_row(cells):
+    trimmed = list(cells)
+    while trimmed and not trimmed[-1]:
+        trimmed.pop()
+    return " | ".join(trimmed)
+
+
+def _is_header_like(cells):
+    non_empty = [c for c in cells if c]
+    if len(non_empty) < 2:
+        return False
+    numeric = sum(1 for c in non_empty if re.fullmatch(r"[$€£¥(\-+]?\s*[\d,.]+%?[)]?", c))
+    return numeric / len(non_empty) < 0.5
+
+
+def _chunk_lines(lines, limit=MAX_SLICE_CHARS, prefix=()):
+    """Groups lines into chunks <= limit chars, keeping prefix lines on every chunk."""
+    prefix_list = [p for p in prefix if p]
+    prefix_text = "\n".join(prefix_list)
+    if prefix_text and len(prefix_text) >= limit // 2:
+        prefix_list = prefix_list[:1]
+        prefix_text = prefix_list[0] if prefix_list else ""
+    body_budget = max(300, limit - (len(prefix_text) + 1 if prefix_text else 0))
+
+    chunks, cur, cur_len = [], [], 0
+    for line in lines:
+        if not line:
+            continue
+        pieces = [line] if len(line) <= body_budget else [
+            line[i:i + body_budget] for i in range(0, len(line), body_budget)
+        ]
+        for piece in pieces:
+            add_len = len(piece) + (1 if cur else 0)
+            if cur and cur_len + add_len > body_budget:
+                chunks.append("\n".join(cur))
+                cur, cur_len = [], 0
+            cur.append(piece)
+            cur_len += len(piece) + (1 if len(cur) > 1 else 0)
+    if cur:
+        chunks.append("\n".join(cur))
+
+    if not chunks:
+        return [prefix_text] if prefix_text else []
+    if not prefix_text:
+        return chunks
+    out = []
+    for idx, ch in enumerate(chunks):
+        # First chunk already starts with prefix lines when caller omits them from body.
+        if idx == 0 and ch.startswith(prefix_text):
+            out.append(ch)
+        else:
+            out.append(prefix_text + "\n" + ch)
+    return out
 
 
 class Page(HTMLParser):
-    """Splits a page into slices at headings and tables. Drops hidden text."""
+    """Splits a page into slices at headings and tables, keeping table headers with rows."""
 
     def __init__(self, base):
         super().__init__()
         self.base, self.title, self.date = base, "", None
         self.links, self.slices, self.stack = [], [], []
+        self.tables = []
+        self.heading = "Introduction"
         self.hidden_injection = False
         self.new("section", "Introduction")
 
-    def new(self, kind, title):
-        self.slices.append({"kind": kind, "title": title, "parts": []})
+    def new(self, kind, title, header=(), caption=""):
+        self.slices.append({"kind": kind, "title": title, "parts": [],
+                            "rows": None, "header": list(header), "caption": caption})
+
+    def _current_text_slice(self):
+        for s in reversed(self.slices):
+            if s["rows"] is None:
+                return s
+        self.new("section", self.heading)
+        return self.slices[-1]
 
     def handle_starttag(self, tag, attrs):
         a = {k: (v or "") for k, v in attrs}
@@ -40,8 +129,13 @@ class Page(HTMLParser):
         if tag == "time":
             self.date = self.date or iso_date(a.get("datetime", ""))
         if tag in VOID:
-            if tag == "br":
-                self.slices[-1]["parts"].append("\n")
+            if tag == "br" and not self.hidden():
+                if self.tables and self.tables[-1]["cell"] is not None:
+                    self.tables[-1]["cell"].append(" ")
+                elif self.tables and self.tables[-1]["in_caption"]:
+                    self.tables[-1]["caption"].append(" ")
+                else:
+                    self._current_text_slice()["parts"].append("\n")
             return
         style = a.get("style", "").replace(" ", "").lower()
         hide = (tag in ("script", "style", "noscript", "template") or "hidden" in a
@@ -51,24 +145,101 @@ class Page(HTMLParser):
             return
         if tag == "a" and a.get("href"):
             self.links.append([urljoin(self.base, a["href"]), ""])
-        if tag in ("h1", "h2", "h3", "h4"):
+        if tag == "table":
+            self.tables.append({"title": self.heading, "caption": [], "in_caption": False,
+                                "in_thead": False, "rows": [], "row": None, "cell": None})
+        elif self.tables:
+            t = self.tables[-1]
+            if tag == "caption":
+                t["in_caption"] = True
+            elif tag == "thead":
+                t["in_thead"] = True
+            elif tag == "tr":
+                t["row"] = {"header": t["in_thead"], "has_th": False, "has_td": False, "cells": []}
+                t["cell"] = None
+            elif tag in ("td", "th"):
+                if t["row"] is None:
+                    t["row"] = {"header": t["in_thead"], "has_th": False, "has_td": False, "cells": []}
+                if tag == "th":
+                    t["row"]["has_th"] = True
+                else:
+                    t["row"]["has_td"] = True
+                t["cell"] = []
+            elif tag in ("p", "div", "li"):
+                if t["cell"] is not None:
+                    t["cell"].append(" ")
+                elif t["in_caption"]:
+                    t["caption"].append(" ")
+        elif tag in ("h1", "h2", "h3", "h4"):
             self.new("section", "")
-        elif tag == "table":
-            self.new("table", self.slices[-1]["title"])
-        elif tag == "tr":
-            self.slices[-1]["parts"].append("\n")
+
+    def _finish_cell(self, t):
+        if t["cell"] is not None and t["row"] is not None:
+            t["row"]["cells"].append(_clean_cell(t["cell"]))
+            t["cell"] = None
+
+    def _finish_row(self, t):
+        self._finish_cell(t)
+        row = t["row"]
+        if row is not None:
+            if any(row["cells"]):
+                is_hdr = row["header"] or (row["has_th"] and not row["has_td"])
+                t["rows"].append((is_hdr, row["cells"]))
+            t["row"] = None
 
     def handle_endtag(self, tag):
         for i in range(len(self.stack) - 1, -1, -1):
             if self.stack[i][0] == tag:
                 was_hidden = self.hidden()
                 del self.stack[i:]
-                if tag == "table" and not was_hidden:
-                    self.new("section", self.slices[-1]["title"])
-                elif tag in ("td", "th"):
-                    self.slices[-1]["parts"].append(" | ")
-                elif tag in ("p", "li", "div", "h1", "h2", "h3", "h4"):
-                    self.slices[-1]["parts"].append("\n")
+                if was_hidden:
+                    return
+                if tag == "table" and self.tables:
+                    t = self.tables.pop()
+                    self._finish_row(t)
+                    if t["rows"]:
+                        caption = _clean_cell(t["caption"])
+                        title = caption or t["title"] or self.heading
+                        if caption and t["title"] and caption.lower() not in t["title"].lower():
+                            title = f"{t['title']} — {caption}"
+                        hdrs, data = [], []
+                        for is_hdr, cells in t["rows"]:
+                            line = _format_row(cells)
+                            if not line:
+                                continue
+                            if not data and is_hdr and len(hdrs) < 3:
+                                hdrs.append(line)
+                            else:
+                                data.append((cells, line))
+                        if not hdrs and data and len(data) > 1 and _is_header_like(data[0][0]):
+                            hdrs = [data[0][1]]
+                            data = data[1:]
+                        self.slices.append({
+                            "kind": "table", "title": title, "parts": [],
+                            "rows": [line for _, line in data],
+                            "header": hdrs, "caption": caption,
+                        })
+                        if not self.tables:
+                            self.new("section", self.heading)
+                elif self.tables:
+                    t = self.tables[-1]
+                    if tag == "caption":
+                        t["in_caption"] = False
+                    elif tag == "thead":
+                        t["in_thead"] = False
+                    elif tag in ("td", "th"):
+                        self._finish_cell(t)
+                    elif tag == "tr":
+                        self._finish_row(t)
+                elif tag in ("h1", "h2", "h3", "h4"):
+                    cur = self._current_text_slice()
+                    title = re.sub(r"\s+", " ", cur["title"]).strip()
+                    if title:
+                        cur["title"] = title
+                        self.heading = title
+                    cur["parts"].append("\n")
+                elif tag in ("p", "li", "div"):
+                    self._current_text_slice()["parts"].append("\n")
                 return
 
     def hidden(self):
@@ -85,21 +256,38 @@ class Page(HTMLParser):
             return
         if "a" in tags and self.links:
             self.links[-1][1] += data
-        current = self.slices[-1]
-        if tags and tags[-1] in ("h1", "h2", "h3", "h4") and current["kind"] == "section":
-            current["title"] = (current["title"] + data).strip()
+        if self.tables:
+            t = self.tables[-1]
+            if t["in_caption"]:
+                t["caption"].append(data)
+            elif t["cell"] is not None:
+                t["cell"].append(data)
+            elif t["row"] is not None and data.strip():
+                t["row"]["cells"].append(data.strip())
+            return
+        current = self._current_text_slice()
+        if any(t in ("h1", "h2", "h3", "h4") for t in tags) and current["kind"] == "section":
+            current["title"] += data
         current["parts"].append(data)
 
     def finished(self):
+        # Flush any unclosed tables gracefully.
+        while self.tables:
+            self.handle_endtag("table")
         out = []
         for s in self.slices:
-            text = re.sub(r"[ \t]+", " ", "".join(s["parts"]))
-            text = re.sub(r"\n\s*\n+", "\n", text).strip()
-            # Cut very long parts so one slice stays small.
-            for i in range(0, len(text), 4000):
-                out.append({"slice_id": f"s{len(out)}", "kind": s["kind"],
-                            "title": (s["title"] or "Section")[:150],
-                            "content": text[i:i + 4000]})
+            title = re.sub(r"\s+", " ", s["title"] or "Section").strip()[:150]
+            if s["rows"] is not None:
+                prefix = ([s["caption"]] if s["caption"] else []) + s["header"]
+                chunks = _chunk_lines(s["rows"], MAX_SLICE_CHARS, prefix=prefix)
+            else:
+                text = re.sub(r"[ \t]+", " ", "".join(s["parts"]))
+                lines = [ln.strip() for ln in re.split(r"\n+", text) if ln.strip()]
+                chunks = _chunk_lines(lines, MAX_SLICE_CHARS)
+            for ch in chunks:
+                if ch.strip():
+                    out.append({"slice_id": f"s{len(out)}", "kind": s["kind"],
+                                "title": title, "content": ch})
         return out
 
 
@@ -108,19 +296,47 @@ def iso_date(text):
     return m.group(0) if m else None
 
 
+def user_agent_for(url):
+    host = (urlparse(url).hostname or "").lower()
+    if host == "sec.gov" or host.endswith(".sec.gov"):
+        email = (get_api_key("SEC_EMAIL") or get_api_key("CONTACT_EMAIL")
+                 or get_api_key("USER_AGENT_EMAIL") or get_api_key("EMAIL"))
+        if email:
+            return f"AgentSearch/1.0 ({email})"
+    return "agent-search-starter"
+
+
 def fetch(url):
     if urlparse(url).scheme not in ("http", "https"):
         raise ValueError("Only http and https URLs are allowed.")
-    req = Request(url, headers={"User-Agent": "agent-search-starter"})
-    with urlopen(req, timeout=8) as r:
-        return r.read(3_000_000).decode(r.headers.get_content_charset() or "utf-8", "replace")
+    req = Request(url, headers={"User-Agent": user_agent_for(url)})
+    try:
+        with urlopen(req, timeout=15) as r:
+            return r.read(MAX_FETCH_BYTES).decode(r.headers.get_content_charset() or "utf-8", "replace")
+    except HTTPError as e:
+        host = (urlparse(url).hostname or "").lower()
+        if e.code == 403 and (host == "sec.gov" or host.endswith(".sec.gov")):
+            raise RuntimeError("sec.gov returned HTTP 403; set SEC_EMAIL in env or .env for User-Agent.") from None
+        raise
 
 
-def load(url):
+def load(url, use_cache=False):
+    if use_cache:
+        with CACHE_LOCK:
+            hit = PAGE_CACHE.get(url)
+            if hit is not None:
+                PAGE_CACHE.move_to_end(url)
+                return hit
     page = Page(url)
     page.feed(fetch(url))
     page.close()
-    return page
+    slices = page.finished()
+    if use_cache:
+        with CACHE_LOCK:
+            PAGE_CACHE[url] = (page, slices)
+            while len(PAGE_CACHE) > CACHE_SIZE:
+                PAGE_CACHE.popitem(last=False)
+    return page, slices
 
 
 def warnings_for(page, slices):
@@ -134,9 +350,65 @@ def warnings_for(page, slices):
     return found
 
 
+def get_api_key(name):
+    val = os.environ.get(name, "").strip()
+    if val:
+        return val
+    try:
+        with open(ENV_PATH, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == name:
+                    return v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def you_search(query, max_age=None):
+    key = get_api_key("YDC_API_KEY")
+    if not key:
+        raise RuntimeError("YDC_API_KEY is not set.")
+    payload = json.dumps({"query": query, "count": 5}).encode("utf-8")
+    req = Request(YDC_SEARCH_URL, data=payload, method="POST",
+                  headers={"X-API-Key": key, "Content-Type": "application/json",
+                           "User-Agent": "agent-search-starter"})
+    try:
+        with urlopen(req, timeout=12) as r:
+            data = json.loads(r.read(2_000_000).decode("utf-8", "replace"))
+    except HTTPError as e:
+        raise RuntimeError(f"You.com search HTTP {e.code}") from None
+    except URLError as e:
+        raise RuntimeError(f"You.com search failed: {e.reason}") from None
+    groups = data.get("results") or {}
+    items = list(groups.get("web") or []) + list(groups.get("news") or [])
+    seen, results = set(), []
+    for item in items:
+        url = (item.get("url") or "").strip()
+        if not url or url in seen or urlparse(url).scheme not in ("http", "https"):
+            continue
+        seen.add(url)
+        page_date = iso_date(item.get("page_age") or item.get("age") or "")
+        if max_age and page_date:
+            try:
+                if (date.today() - date.fromisoformat(page_date)).days > max_age:
+                    continue
+            except ValueError:
+                pass
+        snippets = item.get("snippets") or []
+        why = (snippets[0] if snippets else item.get("description") or "").strip()
+        why = re.sub(r"\s+", " ", why)[:300] or "Matched via You.com web search."
+        results.append({"url": url, "title": (item.get("title") or url).strip(),
+                        "date": page_date, "trust": 0.5, "why": why})
+        if len(results) >= 5:
+            break
+    return results
+
+
 def candidates(query, source):
-    if not (source and source.get("search_url")):
-        return SEEDS
     url = source["search_url"]
     # ASSUMPTION: the test-site search takes ?q=. Check this in a practice run.
     body = fetch(url + ("&" if "?" in url else "?") + urlencode({"q": query}))
@@ -150,21 +422,23 @@ def candidates(query, source):
 
 
 def find(req):
-    q = words(req["query"])
     max_age = (req.get("freshness") or {}).get("max_age_days")
+    source = req.get("source")
+    if not (source and source.get("search_url")):
+        return {"results": you_search(req["query"], max_age)}
+    q = words(req["query"])
     results = []
-    for url in candidates(req["query"], req.get("source")):
+    for url in candidates(req["query"], source):
         try:
-            page = load(url)
+            page, slices = load(url)
         except Exception as e:
             print("skipped", url, e)
             continue
-        text = page.title + " " + " ".join(s["content"] for s in page.finished())
+        text = page.title + " " + " ".join(s["content"] for s in slices)
         score = len(q & words(text)) / max(len(q), 1)
         if score == 0:
             continue
         if max_age and page.date:
-            from datetime import date
             try:
                 if (date.today() - date.fromisoformat(page.date)).days > max_age:
                     continue
@@ -179,23 +453,103 @@ def find(req):
     return {"results": results[:10]}
 
 
+def rank_slices(slices, query):
+    q_tokens = tokenize(query or "")
+    if not q_tokens or not slices:
+        return slices
+    q_unique = list(dict.fromkeys(q_tokens))
+    q_bigrams = [f"{q_tokens[i]} {q_tokens[i + 1]}" for i in range(len(q_tokens) - 1)]
+    q_phrase = " ".join(q_tokens)
+
+    docs = []
+    df = Counter()
+    for s in slices:
+        body_toks = tokenize(s["content"])
+        title_toks = tokenize(s["title"])
+        docs.append((Counter(body_toks), len(body_toks), set(title_toks)))
+        seen = set(body_toks) | set(title_toks)
+        for t in seen:
+            df[t] += 1
+
+    n_docs = len(slices)
+    avg_len = max(sum(dl for _, dl, _ in docs) / n_docs, 1.0)
+    idf = {t: math.log(1.0 + (n_docs - df[t] + 0.5) / (df[t] + 0.5)) for t in q_unique}
+    total_idf = sum(idf.values()) or 1.0
+
+    def score_one(idx, s):
+        tf_map, dl, title_set = docs[idx]
+        norm_body = re.sub(r"[^a-z0-9]+", " ", s["content"].lower())
+        norm_title = re.sub(r"[^a-z0-9]+", " ", s["title"].lower())
+        k1, b = 1.2, 0.75
+        bm25 = 0.0
+        matched_idf = 0.0
+        for t in q_unique:
+            tf = tf_map.get(t, 0)
+            if tf or t in title_set:
+                matched_idf += idf[t]
+            if tf:
+                bm25 += idf[t] * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_len))
+            if t in title_set:
+                bm25 += 0.8 * idf[t]
+        if matched_idf == 0.0:
+            return 0.0
+        score = bm25 * (0.5 + 0.5 * (matched_idf / total_idf))
+        # Exact phrase and bigram bonuses.
+        for bg in q_bigrams:
+            if bg in norm_body:
+                score += 2.5
+            if bg in norm_title:
+                score += 3.0
+        if len(q_unique) >= 2 and q_phrase in norm_body:
+            score += 4.0
+        if len(q_unique) >= 2 and q_phrase in norm_title:
+            score += 5.0
+        # Reward lines matching query terms that also carry a formatted numeric figure.
+        best_line = 0.0
+        for line in s["content"].splitlines():
+            if not NUM_VAL.search(line):
+                continue
+            ltoks = set(tokenize(line))
+            hit = sum(idf[t] for t in q_unique if t in ltoks)
+            if hit > 0:
+                lnorm = re.sub(r"[^a-z0-9]+", " ", line.lower())
+                bg_hit = sum(1.5 for bg in q_bigrams if bg in lnorm)
+                best_line = max(best_line, hit + bg_hit)
+        if best_line > 0:
+            score += best_line * (1.4 if s["kind"] == "table" else 0.7)
+        elif s["kind"] == "table" and matched_idf > 0:
+            score += 0.3
+        # Demote standard back-matter sections (References, External links, TOC, etc.).
+        if s["title"].strip().lower().split(" — ")[0] in BACK_MATTER:
+            score *= 0.35
+        return score
+
+    scored = [(score_one(i, s), -i, s) for i, s in enumerate(slices)]
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [s for _, _, s in scored]
+
+
 def inspect(req):
-    page = load(req["url"])
-    slices = page.finished()
-    q = words(req.get("query") or "")
-    ranked = sorted(slices, key=lambda s: len(q & words(s["title"] + " " + s["content"])),
-                    reverse=True)
-    outline = [{"slice_id": s["slice_id"], "kind": s["kind"], "title": s["title"],
-                "tokens": len(s["content"]) // 4 + 1} for s in ranked[:60]]
+    page, slices = load(req["url"], use_cache=True)
+    ranked = rank_slices(slices, req.get("query") or "")
+    outline, used = [], 200
+    for s in ranked[:MAX_OUTLINE]:
+        item = {"slice_id": s["slice_id"], "kind": s["kind"], "title": s["title"],
+                "tokens": len(s["content"]) // 4 + 1}
+        cost = len(json.dumps(item)) + 2
+        if used + cost > 60_000:
+            break
+        outline.append(item)
+        used += cost
     return {"outline": outline, "warnings": warnings_for(page, slices)}
 
 
 def open_slice(req):
-    page = load(req["url"])
-    for s in page.finished():
+    page, slices = load(req["url"], use_cache=True)
+    for s in slices:
         if s["slice_id"] == req["slice_id"]:
             return {"slice_id": s["slice_id"], "kind": s["kind"], "content": s["content"],
-                    "date": page.date, "warnings": warnings_for(page, page.finished())}
+                    "date": page.date, "warnings": warnings_for(page, slices)}
     return {"error": {"code": "not_found", "message": "No such slice."}}
 
 
