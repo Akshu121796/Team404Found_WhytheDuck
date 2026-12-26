@@ -61,6 +61,7 @@ class Order(unittest.TestCase):
                        ("https://news.velmora.test/x", "Velmora launch year")):
             self.assertTrue(releases.official(url, q), url)
         self.assertFalse(releases.official("https://velmoraguidedtours.test/x", "Velmora Tower history"))
+        self.assertFalse(releases.official("https://physicsdaily.test/x", "Velmora physics prize"))
 
     def test_same_document_is_listed_once(self):
         got = ordering.unique([hit("https://www.a.test/d/?amp=", "D"), hit("https://a.test/d/", "D"), hit("https://a.test/e/", "D")])
@@ -109,6 +110,33 @@ class Size(unittest.TestCase):
         a, b = "http://f.test/other", "http://f.test/codes"
         row = "<table><tr><th>Name</th><th>Id</th></tr><tr><td>VX-8</td><td>41</td></tr></table>" + "<p>Notes.</p>" * 200
         self.assertEqual(set(find("code registry VX-8 id", [a, b], {a: row})), {a, b})
+
+
+    def test_original_designer_is_the_eldest(self):
+        son, wife, father = (hit(f"https://a.test/w/{n}_Quill", n) for n in ("Bo", "Cy", "Ada"))
+        text = {son["url"]: "Bo Quill, born 4 May 1837.", wife["url"]: "Cy Quill, born 2 May 1843.", father["url"]: "Ada Quill, born 1 June 1806."}
+        got = ordering.eldest_first([son, wife, father], text, "birth year of the original bridge designer")
+        self.assertEqual(got[0]["url"], father["url"])
+        self.assertEqual(ordering.eldest_first([son, wife, father], text, "birth year of the engineer")[0]["url"], son["url"])
+
+    def test_subject_and_its_own_page(self):
+        self.assertEqual(ordering.subject("Harrow Gate Bridge opening year"), "Harrow Gate Bridge")
+        self.assertEqual(ordering.subject("2031 Velmoran census people by place"), "2031 Velmoran census")
+        self.assertEqual(ordering.subject("longest river in Velmora"), "")
+        self.assertTrue(ordering.article_on("https://a.test/w/Harrow_Gate_Bridge", "Harrow Gate Bridge"))
+        self.assertFalse(ordering.article_on("https://a.test/w/Harrow_Gate_Bridge_toll", "Harrow Gate Bridge"))
+
+    def test_slow_file_is_replaced_by_the_search_copy(self):
+        import time
+        copy = server._markdown_to_page("http://s.test/big.pdf", "# Report\n" + "Accepted papers: 41.\n\n" * 40)
+        server.PAGE_CACHE.clear()
+        def slow(url, account=None):
+            time.sleep(5)
+            raise OSError("late")
+        start = time.time()
+        with mock.patch.object(server, "fetch", side_effect=slow), mock.patch.object(server, "you_contents", return_value=copy):
+            self.assertTrue(server.load("http://s.test/big.pdf", True)[1])
+        self.assertLess(time.time() - start, 4)
 
 
 if __name__ == "__main__":

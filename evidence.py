@@ -15,6 +15,11 @@ def asks_to_choose(query):
     return bool(_CHOOSING.search(query))
 
 
+def wants_a_test(query):
+    """The question rules out opinion: only something measured will do."""
+    return bool(re.search(r"\b(?:real|actual|own|first-hand|independent) (?:test|trial|benchmark|measurement|use)|\bmeasured\b|\bbenchmark", query, re.I))
+
+
 def weight(title, text):
     """Between about -0.5 for a bare list and +0.5 for a described test with figures."""
     score = 0.0

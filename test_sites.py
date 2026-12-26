@@ -109,8 +109,8 @@ class Local(unittest.TestCase):
         start = time.time()
         r = server.find({"query": "which barley mill for one farm", "source": {"search_url": self.base + "/search"}})["results"]
         self.assertLess(time.time() - start, 1.2)
-        self.assertTrue(r[0]["url"].endswith("/raw.csv"))  # the measurements themselves
-        self.assertTrue(r[1]["url"].endswith("/c"))
+        self.assertTrue(r[0]["url"].endswith("/c"))
+        self.assertTrue(r[1]["url"].endswith("/raw.csv"))  # the figures behind it
         self.assertGreater(r[0]["trust"], r[2]["trust"])
         self.assertTrue(all(set(x) == {"url", "title", "date", "trust", "why"} for x in r))
 

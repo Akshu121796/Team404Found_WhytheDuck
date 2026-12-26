@@ -17,6 +17,10 @@ def official(url, query):
         return False
     names = {w.lower() for w in re.findall(r"[A-Za-z][\w-]+", query)} - _PLAIN
     site = host[-2]
+    if site in names:
+        return True
+    # Only a name may be part of a longer address: "physics" does not make a magazine the owner of a prize.
+    names = {w.lower() for w in re.findall(r"\b[A-Z][\w-]+", query)} - _PLAIN
     # "National Park Service" is nps, and "Golden Gate" is goldengate.
     for run in re.findall(r"[A-Z][a-z]+(?: [A-Z][a-z]+)+", query):
         words = run.lower().split()

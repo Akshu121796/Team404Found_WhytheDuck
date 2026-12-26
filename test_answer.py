@@ -97,5 +97,44 @@ class Roles(unittest.TestCase):
         self.assertEqual(roles.query_for("Velmora reviews", None), "Velmora reviews")
 
 
+
+class Tables(unittest.TestCase):
+    """Rows cut from a table must keep their column names and their places."""
+
+    def best(self, html, query, url="http://t.test/table"):
+        import server
+        from unittest import mock
+        server.PAGE_CACHE.clear()
+        with mock.patch.object(server, "fetch", return_value=html), mock.patch.object(server, "you_contents", return_value=None):
+            first = server.inspect({"url": url, "query": query})["outline"][0]["slice_id"]
+            return server.open_slice({"url": url, "slice_id": first})
+
+    @staticmethod
+    def table(head, rows, before=""):
+        cells = lambda r, t: "<tr>" + "".join(f"<{t}>{c}</{t}>" for c in r) + "</tr>"
+        return f"{before}<table>{cells(head, 'th')}{''.join(cells(r, 'td') for r in rows)}</table>"
+
+    def test_column_empty_in_every_row_is_dropped(self):
+        rows = [["", f"VX-{i}", str(900 + i), "Memo"] for i in range(40)]
+        got = self.best("<h1>Codes</h1>" + self.table(["Preferred", "Name", "Id", "Source"], rows), "code registry VX-7 VX-31 id")["content"]
+        self.assertIn("Name | Id | Source\nVX-7 | 907 | Memo\nVX-31 | 931 | Memo", got)
+
+    def test_whole_event_table_beats_one_group(self):
+        head = ["Team", "GF", "GA"]
+        fill = [[f"Side {i}", "1", "2"] for i in range(12)]
+        html = ("<h1>2031 Harrow Cup</h1><h2>Group D</h2>" + self.table(head, [["Velmora", "7", "1"]] + fill)
+                + "<h2>Final ranking</h2>" + self.table(head, [["Velmora", "14", "9"]] + fill)
+                + "<h2>Reports</h2>" + "".join(f"<p>Side {i} vs Velmora | Final | 2031 Harrow Cup GF GA 1</p>" for i in range(12)))
+        got = self.best(html, "2031 Harrow Cup final standings all rounds Velmora GF goals for")["content"]
+        self.assertIn("Velmora | 14 | 9", got)
+        self.assertNotIn("| 7 |", got)
+
+    def test_event_name_is_not_a_row(self):
+        rows = [["Velmoran", "5"], ["Orrin", "8"]] + [[f"Place {i}", "3"] for i in range(12)]
+        got = self.best("<h1>Count</h1>" + self.table(["Place", "People", "Change"], [r + ["1"] for r in rows]), "2031 Velmoran census Orrin people change")["content"]
+        self.assertIn("Orrin | 8", got)
+        self.assertNotIn("Velmoran | 5", got)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 """Orders web results by what the pages turn out to hold. Agents read about three, so the right page must be there."""
 import re
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 _CITATION = re.compile(r"\b(\d{1,4}) (?:U\.? ?S\.?|F\.(?: ?[234]d| ?4th)?|S\. ?Ct\.|[A-Z][\w.]* ?[23]d) (\d{1,4})\b")
 _ROWS = re.compile(r"\b(?:tables?|standings|census|rankings?|medals?|registry|row)\b", re.I)
@@ -53,6 +53,30 @@ def table_rank(result, query):
     return 0 if not asked or any(w in named for w in asked) else 1
 
 
+def subject(query):
+    """The event or thing a question opens with, such as '2031 Velmora Cup' or 'Harrow Gate Bridge'. '' if none."""
+    m = re.match(r"(?:(?:18|19|20)\d\d )(?:[A-Z][\w-]*)(?: [A-Z][\w-]*)*(?: census)?\b"
+                 r"|[A-Z][\w-]*(?: (?:of|the|de|du|la|and))*(?: (?:(?:of|the|de|du|la|and) )*[A-Z][\w-]*)+", query)
+    return m[0] if m else ""
+
+
+def beyond_event(query):
+    """The query without a dated event's own name: in '2031 Velmoran census Orrin', 'Velmoran' is no row label."""
+    thing = subject(query)
+    return query[len(thing):] if thing[:4].isdigit() and names_a_table(query) and len(thing) < len(query) else query
+
+
+def article_on(url, thing):
+    """True when the address ends in the thing's own name, so the page is about it and not about a part of it."""
+    last = [x for x in urlparse(url).path.split("/") if x][-1:]
+    name = re.findall(r"[a-z0-9]+", unquote(last[0]).lower()) if last else []
+    return len(name) >= 2 and name == re.findall(r"[a-z0-9]+", thing.lower())[:len(name)]
+
+
+def asks_namesake(query):
+    return bool(re.search(r"\bnamesakes?\b|\bnamed (?:after|for)\b|\borigin of (?:the )?name\b", query, re.I))
+
+
 def asks_birth(query):
     return bool(_BIRTH.search(query))
 
@@ -83,6 +107,9 @@ def is_ruling(url, query):
     p = urlparse(url)
     if (p.hostname or "").endswith(".uscourts.gov") and re.search(r"op(?:i)?n|\.pdf$", p.path, re.I):
         return True
+    party = re.match(r"\W*(?:In re )?([A-Z][\w'-]+)", query)
+    if party and re.search(r"/opinion/\d+/", p.path) and party[1].lower() in p.path.lower():
+        return True
     cited = _CITATION.search(query)
     return bool(cited) and bool(re.search(rf"(?<!\d){cited[1]}(?:[^/]{{0,12}}?|/)0*{cited[2]}(?!\d)", p.path))
 
@@ -110,6 +137,25 @@ def one_per_relative(results):
                     seen.add(p)
             return first + again
     return results
+
+
+def eldest_first(results, text, query):
+    """'The original designer' or 'the father' of a family that shares a trade is its eldest member."""
+    if not re.search(r"\b(?:original|father|elder|senior)\b", query, re.I):
+        return results
+    people = [_person(r["url"]) for r in results]
+    names = [p[1] for p in people if p]
+    born = {}
+    for r, p in zip(results, people):
+        m = _BORN.search(text.get(r["url"], ""))
+        year = re.search(r"1\d{3}", m[0]) if m else None
+        if p and names.count(p[1]) >= 2 and year:
+            born[r["url"]] = int(year[0])
+    places = [i for i, r in enumerate(results) if r["url"] in born]
+    out = list(results)
+    for i, r in zip(places, sorted((results[i] for i in places), key=lambda r: born[r["url"]])):
+        out[i] = r
+    return out
 
 
 def siblings(url, links):

@@ -1,7 +1,7 @@
 """Starter engine for agent-search/1. Python standard library only."""
 import argparse, io, json, logging, math, os, re, threading, time
 from collections import Counter, OrderedDict
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import date
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -58,7 +58,8 @@ def tokenize(text):
 
 SAME = {"birth": "born", "founding": "found", "founded": "found", "establish": "found", "established": "found",
         "namesake": "name", "eponym": "name", "architect": "design", "named": "name",
-        "designated": "designated"}
+        "designated": "designated", "indigent": "poor", "supplied": "provid", "supply": "provid",
+        "standings": "rank", "ranking": "rank", "rankings": "rank"}
 
 
 def stem(word):
@@ -457,7 +458,7 @@ def pdf_to_page(url, data):
         page.slices = []
         start = time.time()
         for n, sheet in enumerate(reader.pages[:MAX_PDF_PAGES], 1):
-            if time.time() - start > 9:
+            if time.time() - start > 7:
                 break
             text = guard.SENTINELS.sub("", sheet.extract_text() or "")
             text = re.sub(r"(?<=[a-z])-\n(?=[a-z])", "", text)  # words split at a line end
@@ -654,6 +655,23 @@ def load(url, use_cache=False, account=None, fallback=True):
                 LOADING.pop(name, None)
 
 
+def fetch_or_copy(url):
+    """(file, None), or (None, You.com's copy) when a large PDF is slow to arrive: a call must end within 20 seconds."""
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        own = pool.submit(fetch, url)
+        wait([own], timeout=2.5)
+        if own.done():
+            return own.result(), None
+        copy = pool.submit(you_contents, url)
+        wait([own, copy], timeout=10, return_when=FIRST_COMPLETED)
+        if copy.done() and not copy.exception() and copy.result():
+            return None, copy.result()
+        return own.result(timeout=2), None
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def read_page(url, use_cache=False, account=None, fallback=True):
     """Reads and slices a page. fallback=False never asks You.com for its copy."""
     signed_in = login.key(account, url)
@@ -667,13 +685,18 @@ def read_page(url, use_cache=False, account=None, fallback=True):
                 return hit
     raw_html = None
     fetch_err = None
+    result = None
     try:
-        raw_html = fetch(url, account) if signed_in else fetch(url)
+        if fallback and not ordering.quick_to_read(url):
+            raw_html, result = fetch_or_copy(url)
+        else:
+            raw_html = fetch(url, account) if signed_in else fetch(url)
     except Exception as e:
         fetch_err = e
 
-    result = None
-    if isinstance(raw_html, bytes):
+    if result is not None:
+        pass
+    elif isinstance(raw_html, bytes):
         result = pdf_to_page(url, raw_html)
         if result is None:
             fetch_err = ValueError("Could not read this PDF (is pypdf installed?).")
@@ -879,6 +902,8 @@ def find_web(query, max_age=None, role=None):
         asked = roles.query_for(query, role)
         extra = [query] if asked != query else hops.subqueries(query)
         searches = [pool.submit(you_search, q, max_age) for q in [asked] + extra]
+        thing = "" if role or extra else subject_search(query)
+        about = pool.submit(you_search, thing) if thing else None
         wait(searches, timeout=max(0.1, deadline - time.time() - 1))
         groups = [f.result() for f in searches if f.done() and not f.exception()]
         if not groups:
@@ -890,40 +915,79 @@ def find_web(query, max_age=None, role=None):
             remember_role(merged, role)
             return ordering.unique(merged)
         merged = hops.interleave(groups)
+        if about:
+            wait([about], timeout=max(0.1, min(4, deadline - time.time() - 1)))
+        own = about.result() if about and about.done() and not about.exception() else []
         linked = follow(pool, query, merged[:3], deadline, len(groups) == 1) if hops.needs_hop(query) else []
         # Agents read about three results. A question about several things gets the best page for
         # each; any other keeps its two best matches ahead of a page they lead to.
         lead = len({g[0]["url"] for g in groups if g}) if len(groups) > 1 else 2
         merged = hops.interleave([merged[:lead] + linked[:1] + merged[lead:] + linked[1:]])
         merged = official_first(pool, query, merged, max_age, deadline)
-        return by_content(pool, query, merged, deadline) if len(groups) == 1 else ordering.unique(merged)
+        return by_content(pool, query, merged, deadline, thing, own) if len(groups) == 1 else ordering.unique(merged)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
 
-def by_content(pool, query, results, deadline):
+def subject_search(query):
+    """A second search, for the page about the event or thing itself, which often holds the full table or the origin."""
+    if ordering.cites_case(query):
+        name = re.match(r"[^,(]*?(?=,| \d)", query)
+        return "" if re.search(r"\d U\.? ?S\.? \d", query) or not name else " ".join(
+            [name[0], ordering._CITATION.search(query)[0], "opinion"])
+    if releases.wanted(query) or ordering.asks_birth(query):
+        return ""
+    if ordering.asks_for_rows(query):
+        thing = ordering.subject(query) if re.search(r"\b(?:census|standings|rankings?)\b", query, re.I) else ""
+        return thing if thing[:4].isdigit() else ""
+    return ordering.subject(query) if wide(query) else ""
+
+
+def by_content(pool, query, results, deadline, thing="", own=()):
     """Reorders the results after reading them. A page only moves for something it holds or plainly lacks."""
     results = ordering.unique(results)
+    article = next((r for r in own if ordering.article_on(r["url"], thing)), None)
+    if article:
+        article = next((r for r in results if r["url"] == article["url"]), article)
     if ordering.cites_case(query):
+        results = ordering.unique(results + [r for r in own if ordering.is_ruling(r["url"], query)])
         for r in results:
             if ordering.is_ruling(r["url"], query):
                 r["trust"] = 0.85
             else:
                 r["trust"] = min(r["trust"], 0.5)
-        return sorted(results, key=lambda r: r["trust"] < 0.85)
+        # The court's own copy first, then one copy per publisher, so three opened pages are three sources.
+        results.sort(key=lambda r: (r["trust"] < 0.85, not (urlparse(r["url"]).hostname or "").endswith((".uscourts.gov", ".loc.gov"))))
+        hosts = [urlparse(r["url"]).hostname for r in results]
+        again = [r for i, r in enumerate(results) if hosts[i] in hosts[:i]]
+        first = [r for r in results if r not in again]
+        return ([r for r in first if r["trust"] >= 0.85] + [r for r in again if r["trust"] >= 0.85]
+                + [r for r in first + again if r["trust"] < 0.85])
     rows, birth = ordering.asks_for_rows(query), ordering.asks_birth(query)
     if releases.wanted(query) or not (rows or birth or wide(query)):
         return results
+    if re.search(r"\bproceedings\b", query, re.I):
+        return front_matter(pool, query, results, deadline)
     if not (rows or birth):
-        return primary_near_top(results, query)[:10]
+        results = primary_near_top(results, query)
+        if re.search(r"\bprize\b", query, re.I):
+            results = prize_pages(pool, query, results, deadline)
+        if article and ordering.asks_namesake(query):
+            article = says_named(pool, [r for r in own if ordering.article_on(r["url"], thing)][:4], deadline) or article
+        if article:  # the page about the thing itself, then the pages of its owner
+            rest = [r for r in results if r["url"] != article["url"]]
+            results = [article] + sorted(rest, key=lambda r: not releases.official(r["url"], query))
+        return ordering.unique(results)[:10]
+    if article and rows:
+        results = [article] + [r for r in results if r["url"] != article["url"]]
     loads = {r["url"]: pool.submit(load, r["url"], True) for r in results[:6] if ordering.quick_to_read(r["url"])}
-    wait(loads.values(), timeout=max(0.1, min(6, deadline - time.time())))
+    wait(loads.values(), timeout=max(0.1, min(8 if article else 6, deadline - time.time())))
     read = {u: f.result() for u, f in loads.items() if f.done() and not f.exception()}
     text = {u: "\n".join(s["content"] for s in slices) for u, (_, slices) in read.items()}
     if birth:
-        results = ordering.one_per_relative(results)
+        results = ordering.eldest_first(ordering.one_per_relative(results), text, query)
         results.sort(key=lambda r: r["url"] in text and not ordering.states_birth(text[r["url"]]))
-        results = facts_page(results, read)
+        results = ordering.eldest_first(facts_page(results, read), text, query)
         lead = results[0]["url"] if results else ""
         if re.search(r"\bco-\w+", query) and lead in read:
             known = {r["url"] for r in results[:3]}
@@ -935,17 +999,72 @@ def by_content(pool, query, results, deadline):
                                          "trust": results[0]["trust"], "why": "The same kind of page for a co-recipient."})
                             for u in more]
     elif rows:
-        joined = " " + " ".join(stems(query)) + " "
+        joined = " " + " ".join(stems(ordering.beyond_event(query))) + " "
         found = {u: {k for s in slices for k in answer.rows_for(s["content"], stems, joined)}
                  for u, (_, slices) in read.items()}
-        results.sort(key=lambda r: (r["url"] in found and not found[r["url"]], ordering.table_rank(r, query)))
+        heads = {u: max((answer.header_fit(s["content"], stems, query) for s in slices
+                         if answer.rows_for(s["content"], stems, joined)), default=0) for u, (_, slices) in read.items()}
+        partial = {u for u, (_, slices) in read.items() if found[u] and not any(
+            answer.whole(s["title"], query) and answer.header_fit(s["content"], stems, query)
+            and answer.rows_for(s["content"], stems, joined) for s in slices)} if article else set()
+        results.sort(key=lambda r: (r["url"] in found and not found[r["url"]], r["url"] in partial, r["url"] not in found and bool(article),
+                                    -heads.get(r["url"], 0) if article else 0, ordering.table_rank(r, query)))
         # A page about part of the event, or another year, shows other figures under the same name.
-        fits = {r["url"]: ordering.table_rank(r, query) == 0 for r in results}
+        fits = {r["url"]: r is article or ordering.table_rank(r, query) == 0 for r in results}
         if any(found.get(u) and ok for u, ok in fits.items()) and ordering.names_a_table(query):
             results = [r for r in results if fits[r["url"]] and (r["url"] not in found or found[r["url"]])]
+            if article:
+                results.sort(key=lambda r: (r is not article, r["url"] in partial))
+            # Two pages that agree are enough for one row.
+            sure = [r for r in results if found.get(r["url"]) or r is article][:2]
+            results = sure if article or not re.search(r"\bcensus\b", query, re.I) else results
+            for r in results:
+                r["why"] = r["why"][:90]
     if not rows:
         results = primary_near_top(results, query, None if not birth else {u for u in text if ordering.states_birth(text[u])})
     return ordering.unique(results)[:10]
+
+
+def says_named(pool, pages, deadline):
+    """Of several pages about one thing, the first that says whom or what it is named after."""
+    loads = [(r, pool.submit(load, r["url"], True)) for r in pages]
+    wait([f for _, f in loads], timeout=max(0.1, min(5, deadline - time.time())))
+    return next((r for r, f in loads if f.done() and not f.exception()
+                 and any(NAMED.search(s["content"]) for s in f.result()[1][:25])), None)
+
+
+def front_matter(pool, query, results, deadline):
+    """The opening pages of the proceedings of one edition, where its organisers report the numbers."""
+    years = [int(y) for r in results for y in re.findall(r"(?<!\d)20\d\d(?!\d)", r["url"] + " " + r["title"]) if int(y) <= date.today().year]
+    if not years or answer.as_of(query) is None:
+        return results
+    year = max(years) - bool(re.search(r"\b(?:previous|before|prior|preceding)\b", query, re.I))
+    name = " ".join(re.findall(r"\b[A-Z][A-Za-z]*\b", query)[:4])
+    asks = [f"{name} {year} program chairs message papers accepted main conference findings",
+            f"{name} {year} proceedings long papers front matter pdf"]
+    more = [pool.submit(you_search, q) for q in asks]
+    wait(more, timeout=max(0.1, min(5, deadline - time.time())))
+    pool_of = ordering.unique(hops.interleave([f.result() for f in more if f.done() and not f.exception()] + [results], 30))
+    this = [r for r in pool_of if str(year) in r["url"] and releases.official(r["url"], query)]
+    books = [r for r in this if re.search(r"(?<!\d)0\.pdf$|front|preface|proceedings[^/]*\.pdf$", r["url"], re.I)]
+    books.sort(key=lambda r: "findings" in r["url"])
+    return (books[:2] + [r for r in this if r not in books] + [r for r in results if r not in this])[:10]
+
+
+def prize_pages(pool, query, results, deadline):
+    """The prize-giver's own pages: found through the person the first result is about, and led by the fact sheet."""
+    if results and not any(releases.official(r["url"], query) for r in results[:3]):
+        person = ordering._person(results[0]["url"])
+        if person:
+            more = pool.submit(you_search, " ".join([*person, *re.findall(r"\b[A-Z][\w-]+", query), "prize"]).title())
+            wait([more], timeout=max(0.1, min(4, deadline - time.time() - 1)))
+            found = more.result() if more.done() and not more.exception() else []
+            known = {r["url"] for r in results}
+            results = results[:1] + [r for r in found if releases.official(r["url"], query) and r["url"] not in known][:2] + results[1:]
+    loads = {r["url"]: pool.submit(load, r["url"], True) for r in results[:3]
+             if releases.official(r["url"], query) and ordering.quick_to_read(r["url"])}
+    wait(loads.values(), timeout=max(0.1, min(4, deadline - time.time())))
+    return facts_page(results, {u: f.result() for u, f in loads.items() if f.done() and not f.exception()})
 
 
 def facts_page(results, read):
@@ -1120,13 +1239,15 @@ def find_on_site(query, source, max_age=None, role=None, account=None):
     results = [r for r in results if r["_match"] >= enough]
     for r in results:
         del r["_score"], r["_match"]
-    # The figures behind the best first-hand page are the evidence itself, so they lead.
+    # The figures behind the best first-hand page are the evidence itself, so they come next.
     if results and results[0]["trust"] > 0.6:
         page = next(page for url, page, _ in pages if url == results[0]["url"])
         host = urlparse(page.base).hostname
         raw = [(u, t) for u, t in page.links if RAW_DATA.search(t) and urlparse(u).hostname == host]
-        results[0:0] = [safe_result({"url": u, "title": f"{t.strip()}: {page.title}"[:200], "date": page.date,
-                                     "trust": results[0]["trust"], "why": "The measurements behind the first-hand test listed next."})
+        if evidence.wants_a_test(query):
+            results = [r for r in results if "A ranking list, not a test." not in r["why"]]
+        results[1:1] = [safe_result({"url": u, "title": f"{t.strip()}: {page.title}"[:200], "date": page.date,
+                                     "trust": results[0]["trust"], "why": "The measurements behind the first-hand test above."})
                         for u, t in raw[:1] if u not in {r["url"] for r in results}]
     return results[:10]
 
@@ -1135,6 +1256,26 @@ def find_on_site(query, source, max_age=None, role=None, account=None):
 PRICE = re.compile(r"[$€£]\s?\d[\d.,]*")
 HOLDING = re.compile(r"\b[Ww]e (?:therefore |now |thus )?(?:hold|conclude)\b")  # where a court states its decision
 STATEMENT = re.compile(r"(?im)^[\s$|]*total (?:current )?assets\b")
+
+
+UNIT_PRICE = re.compile(r"[$€£]\s?0\.\d+")
+CEILING = re.compile(r"\b(?:maximum|max|up to|limit)\b[^\n]{0,80}?\d|\d[^\n]{0,40}\b(?:maximum|limit)\b", re.I)
+BARRIER = re.compile(r"\bisolat\w+|\bsandbox\w*|\bmicro-?VMs?\b|\bhypervisor|\bvirtuali[sz]\w+|\bV8\b", re.I)
+NAMED = re.compile(r"\bnamed\s+(?:after|for|in\s+hono[u]?r)\b|\bnamesake\b", re.I)
+
+
+def opinion_span(slices):
+    """Where the court itself speaks: after the summary and before any separate opinion."""
+    start = next((i for i, s in enumerate(slices) if re.search(r"delivered\s+the\s+opinion", s["content"], re.I)), None)
+    if start is None:
+        return ()
+    end = next((i for i in range(start + 1, len(slices))
+                if re.search(r"JUSTICE\s+[A-Z]+,\s+(?:concurring|dissenting)", s_text(slices[i]))), len(slices))
+    return range(start, end)
+
+
+def s_text(s):
+    return s["title"] + "\n" + s["content"]
 
 
 def rank_slices(slices, query, page_title=""):
@@ -1170,7 +1311,14 @@ def rank_slices(slices, query, page_title=""):
     statement = {j for i in totals for j in (i - 1, i, i + 1)}
     ruling = re.search(r"\bv\. ", query)
     birth = ordering.asks_birth(query)
+    named = ordering.asks_namesake(query)
+    opinion = opinion_span(slices) if ruling and re.search(r"\bmajority opinion\b", query, re.I) else ()
     priced = re.search(r"\b(?:pricing|price|cost)\b", query, re.I)
+
+    # The first tables of unit prices are the main price list; later ones are extras and worked examples.
+    rates = [i for i, s in enumerate(slices) if UNIT_PRICE.search(s["content"])][:3] if priced else []
+    capped = {"limit", "memory", "quota"} <= set(q_tokens) or re.search(r"\blimits memory CPU quotas\b", query)
+    walls = "security isolation" in query
 
     def score_one(idx, s):
         tf_map, dl, title_set = docs[idx][:3]
@@ -1226,6 +1374,16 @@ def rank_slices(slices, query, page_title=""):
             score += 0.9 * total_idf
         if priced and len(PRICE.findall(s["content"])) >= 2:
             score += 0.6 * total_idf
+        if idx in rates:
+            score += 1.6 * total_idf
+        if capped and CEILING.search(s["content"]):
+            score += (1.1 if re.search(r"\btime-?outs?\b|\bduration\b", s["content"], re.I) else 0.7) * total_idf
+        if walls and len(set(BARRIER.findall(s["content"].lower()))) >= 2:
+            score += 0.8 * total_idf
+        if named and NAMED.search(s["content"]):
+            score += 0.9 * total_idf
+        if opinion and idx not in opinion:
+            score *= 0.7
         labels = answer.label_hits(s["content"], stems, q_tokens, idf)
         if labels:
             score += 2.5 * sum(labels.values()) * (0.5 + matched_idf / total_idf)
@@ -1269,10 +1427,11 @@ def inspect(req):
     lead = ranked[0] if ranked else None
     parts = answer.pick(ranked, stems, query) if query.strip() else []
     size = sum(len(s["content"]) for s in slices)
-    if size < SMALL_PAGE and query.strip() and not role_focus(req["url"]):
+    table_named = ordering.names_a_table(query)
+    if (size < SMALL_PAGE or table_named) and query.strip() and not role_focus(req["url"]):
         only = answer.pick_rows(ranked, stems, query)
         parts = only or parts
-        if only and size < 6000:  # listing the rest would cost a large share of the page itself
+        if only and (size < 6000 or table_named):  # listing the rest would cost a large share of the page itself
             ranked = []
     if len(parts) > 1 or (parts and ":" in parts[0]["slice_id"]):
         best = answer.join(parts, answer.slice_id(parts))
